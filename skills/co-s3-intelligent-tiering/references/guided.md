@@ -24,7 +24,7 @@ Follow the six stages in order. This file gives the sequence; the references hol
 - `references/checks.md`: stage 3, always. The twelve ordered checks and their control flow.
 - `references/costing.md`: stage 4. Metric coverage, the fee function and the savings figure.
 - `references/assessment-guide.md`: stage 1, always, then with `references/assessment-v1.schema.json` at stage 5. The saved result and the customer report.
-- `references/change-proposal.md`: stage 6, for each recommended bucket.
+- `references/change-proposal.md`, or `references/fix-guide.md` by hand: stage 6.
 - `references/native-projection.md`: only when the user explicitly asks for a replay packet or output in the finder's native shape.
 
 ## 1. Scope and access
