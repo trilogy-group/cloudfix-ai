@@ -19,6 +19,8 @@ Initialize each row with `approved=undefined`, `stopProcessing=false`, `annualSa
 | 11 `MinimalSavings` | Savings Threshold | `annualSavings > 50`; `{annualSavings,annualCost,minimalSavings:50,reason}`. | Ordinary |
 | 12 `MaximumSavings` | Savings Threshold | `annualSavings <= annualCost`; `{annualSavings,annualCost,reason}`. | Ordinary |
 
+At order 9, after handling read faults, distinguish missing evidence from a measured zero. If no object count was returned, no payload storage class returned a size sample, or a zero object count conflicts with a positive payload size, stop with `HasObjectMetrics` marked `not_evaluated`. Keep the metric gaps and explain which evidence is missing or inconsistent. Record `needs_evidence` with a GetMetricData request and include the bucket in `unassessed_ids` (partial run). Use the first raw size samples before GiB rounding. An unused class with no samples does not invalidate measurements in other classes. Measured zeros and small measured payloads that round to zero still follow the normal eligibility rules.
+
 "Section 5" in this table is `references/costing.md`, which defines the metric-gap reasons, the fee function and both value objects.
 
 The thresholds are the fixed source settings listed in stage 3 of `guided.md`. The constructor supplies `50` explicitly, so generic `MINIMAL_SAVINGS` environment defaults do not override it. No tenant-config setting is consumed by this validator; native CUR discovery separately uses the tenant resource-cost threshold.
