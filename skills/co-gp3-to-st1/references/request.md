@@ -11,7 +11,7 @@ The served definition is the contract. This file only helps you read it and buil
   "region": "<one Region>",
   "resources": [
     {"resourceId": "<as the finder's resourceId description says>",
-     "totalCost": {"annualCost": null},
+     "totalCost": {"annualCost": 120.0, "publicAnnualCost": 150.0},
      "additionalBilling": {}}
   ],
   "aws": {"<service>": {"<field>": ["<records as the describe call returned them>"]}},
@@ -19,7 +19,7 @@ The served definition is the contract. This file only helps you read it and buil
 }
 ```
 
-The frame shows an unknown annual cost. Include only the fields the finder accepts and supply each known amount as described below. Send it with this command only. It deletes any response file of an earlier send first. Its `jq` check stops the send when the file is not exactly one JSON object, or when the request holds a `TagList`, `Tags` or `tags` key (empty or not), or an `aws.eks.tags` entry other than `{}`: it prints `NOT SENT` and exits 1. Correct the file and run it again; never send without the check. The command sends `sent-<finderId>-<n>.json`, the checked object as `jq` wrote it (compact JSON), never the bytes of your file: keep it as the record of what CloudFix received. When `curl` fails, it prints `SEND FAILED` with curl's exit code and exits 1: CloudFix may have received the request, so read the status table before you send it again. Read `response-<finderId>-<n>.json` only when the command exits 0 and printed an HTTP status code.
+The frame uses illustrative billed and public costs. Replace both figures with evidence for this resource. Include only the fields the finder accepts and supply each known amount as described below. Send it with this command only. It deletes any response file of an earlier send first. Its `jq` check stops the send when the file is not exactly one JSON object, or when the request holds a `TagList`, `Tags` or `tags` key (empty or not), or an `aws.eks.tags` entry other than `{}`: it prints `NOT SENT` and exits 1. Correct the file and run it again; never send without the check. The command sends `sent-<finderId>-<n>.json`, the checked object as `jq` wrote it (compact JSON), never the bytes of your file: keep it as the record of what CloudFix received. When `curl` fails, it prints `SEND FAILED` with curl's exit code and exits 1: CloudFix may have received the request, so read the status table before you send it again. Read `response-<finderId>-<n>.json` only when the command exits 0 and printed an HTTP status code.
 
 ```sh
 rm -f response-<finderId>-<n>.json sent-<finderId>-<n>.json
@@ -74,7 +74,9 @@ def day: . - . % 86400;
 
 Each cost field's description names the service, the line items, the window and the multiplier. They differ per finder; do not reuse one finder's window for another.
 
-**Cost basis.** Skip cost collection when the finder requires no cost. The API accepts a top-level `costSource` per request. It labels the figures you supply. It does not calculate prices or convert estimates to billed costs. Use `cur` (the default) for billed costs. Use `list_price` only when the instructions for this run explicitly call for AWS public list prices. In that mode, use the run guide and served definition for the applicable public rates and usage window, set `costSource` to `list_price`, and skip the billing report steps below. Never mix the two bases in a request or silently switch between them.
+**Cost basis.** Skip cost collection when the finder requires no cost. The API accepts a top-level `costSource` per request. It labels the figures you supply. It does not calculate prices or convert estimates to billed costs. Use `cur` (the default) for billed costs. Use `list_price` only when the instructions for this run explicitly call for AWS public list prices. In that mode, use the run guide and served definition for the applicable public rates and usage window, set `costSource` to `list_price`, and skip the billing report steps below. Use one basis for all `annualCost` values in the request. Never silently switch between bases.
+
+Whenever you supply a numeric `totalCost.annualCost`, include `totalCost.publicAnnualCost` for the same resource and window. In list-price mode send the same public amount in both fields. In billed-cost mode use the billed amount and the corresponding public amount. If either is unknown, omit both fields and any dependent fields the definition ties to them. Never send 0 for an unknown cost. A cost-dependent verdict then returns `needs_evidence` and a partial run.
 
 **Billed costs.** The account's Cost and Usage Report (CUR or a Data Export) with resource IDs, queried per `line_item_resource_id`. Cost Explorer is not a source: it has no per-resource cost for these services.
 
@@ -83,7 +85,7 @@ Each cost field's description names the service, the line items, the window and 
 3. Follow each cost field's description for which rows count, how each row type is priced (Savings Plan, reservation and fee rows have their own rules), and where to round. Do not replace it with a general rule.
 4. Find a resource's rows by the form and case that the finder's `resourceId` description names. A DB cluster's own rows are not under its `DBClusterArn`.
 
-**Costs without a billing report.** If no report is readable, say so and send no resource: list each one as "not assessed: no cost". Do not substitute list prices. If the report is readable but a resource has no billing data, omit its `totalCost.annualCost` or send null. A cost-dependent verdict then returns `needs_evidence` and a partial run. In either mode, leave unknown annual costs out or send null. Never send 0 for an unknown cost: a real 0 fails the saving check as "no saving".
+**Costs without a billing report.** In billed-cost mode only, if no report is readable, say so and send no resource. List each as "not assessed: no cost". Do not substitute list prices. When the report is readable but a resource lacks billing data, apply the missing-cost rule above.
 
 ## Answers
 
