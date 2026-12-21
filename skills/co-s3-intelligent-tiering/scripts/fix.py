@@ -63,6 +63,15 @@ def retry_later(code):
     return lost_code(code) or code in TRANSIENT_CODES or code in RETRY_LATER
 
 
+def unread(what, error):
+    """A read of plan_resource that failed, as the entry's field: `unchecked` when a later run may get an answer (a throttle, a server
+    error, no answer), so plan writes nothing and its next action is "plan again"; otherwise `refusal`, which sends the person to the
+    proposal. An answer that lacks what was read (EmptyAnswer) is a refusal at plan time, also where apply tries it again: nothing is
+    approved yet, and the person looks."""
+    code = error.split(":", 1)[0]
+    return {"unchecked" if retry_later(code) and code != "EmptyAnswer" else "refusal": "%s could not be read: %s" % (what, error)}
+
+
 class UsageError(Exception):
     """An input this command cannot use. Exit 2."""
 
@@ -212,8 +221,8 @@ def render(entry, values=None, dry_run=False):
     words = ["aws", entry["service"], kebab(entry["operation"])]
     for key, value in params.items():
         flag = "--" + kebab(key)
-        if value is True:
-            words.append(flag)
+        if isinstance(value, bool):  # the AWS CLI spells a false flag --no-<flag>
+            words.append(flag if value else "--no-" + flag[2:])
         elif isinstance(value, list) and value and all(isinstance(item, (str, int)) for item in value):
             words += [flag] + [shell_word(item) for item in value]
         elif isinstance(value, (dict, list)):
@@ -472,10 +481,12 @@ class Context:
 
     def keep_recovery(self, rid, saved):
         """Save what the resource's first write replaces, as a JSON file beside execution.json, before that write is sent. True once
-        saved (a resumed run keeps the first record: by then a write may have changed the resource); False when it cannot be saved,
-        with the resource halted as failed and nothing sent. With RECOVERY_RECORD set, write() sends nothing until this succeeded."""
+        saved; False when it cannot be saved, with the resource halted as failed and nothing sent. Once a write may have reached AWS, a
+        resumed run keeps the first record: the resource may no longer be what it was. Until then each run saves it again, so a run
+        that follows a refused write does not act with an earlier run's copy of the resource. With RECOVERY_RECORD set, write() sends
+        nothing until this succeeded."""
         rec = self.record(rid)
-        if rec.get("recovery"):
+        if rec.get("recovery") and resource_started(rec):
             return True
         safe = re.sub(r"[^\w.-]", "_", rid)  # an ID that needed changing gets a short hash of itself, so two IDs never share a file
         path = os.path.join(os.path.dirname(self.path), "recovery-%s.json" % (
@@ -487,9 +498,16 @@ class Context:
         except OSError as fault:
             self.halt(rid, "the recovery record %s could not be saved (%s), so nothing was sent" % (path, fault), False)
             return False
-        rec["recovery"] = {"path": path, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "saved_at": moment}
+        rec["recovery"] = {"path": path, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "saved_at": moment,
+                           "run": len(self.execution.get("runs") or [])}
         self.save()
         return True
+
+    def recovery_stale(self, rid):
+        """Whether an earlier run saved the resource's recovery record and no write may have reached AWS since: the resource may have
+        changed, so a handler of a state reached without a write reads it and saves the record again before it sends one."""
+        rec = self.record(rid)
+        return bool(rec.get("recovery")) and not resource_started(rec) and rec["recovery"].get("run") != len(self.execution.get("runs") or [])
 
     def expired(self, rid, rec):
         """Whether the plan expired before this resource's first write; the resource is then stopped. Asked at each resource's first
@@ -1316,7 +1334,7 @@ def plan_resource(ctx, finding, rid):
         return dict(entry, refusal="the finding's bucketName is %s, not %s" % (parameters.get("bucketName"), rid))
     tags, error = read_tags(ctx, rid)
     if error:
-        return dict(entry, refusal="the bucket's tags could not be read: %s" % error)
+        return dict(entry, **unread("the bucket's tags", error))
     if tags is None:
         return dict(entry, refusal="the bucket no longer exists")
     entry["current"] = {"tags": tag_map(tags)}
@@ -1325,7 +1343,7 @@ def plan_resource(ctx, finding, rid):
         return dict(entry, refusal=refusal)
     configuration, error = read_configuration(ctx, rid)
     if error:
-        return dict(entry, refusal="the lifecycle configuration could not be read: %s" % error)
+        return dict(entry, **unread("the lifecycle configuration", error))
     entry["current"].update(rule_ids=rule_ids(configuration), transition_default=(configuration or {}).get(TRANSITION_DEFAULT))
     ours = [rule for rule in (configuration or {}).get("Rules") or [] if rule.get("ID") == RULE_ID]
     if ours and moves_everything(ours[0]):

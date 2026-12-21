@@ -63,6 +63,15 @@ def retry_later(code):
     return lost_code(code) or code in TRANSIENT_CODES or code in RETRY_LATER
 
 
+def unread(what, error):
+    """A read of plan_resource that failed, as the entry's field: `unchecked` when a later run may get an answer (a throttle, a server
+    error, no answer), so plan writes nothing and its next action is "plan again"; otherwise `refusal`, which sends the person to the
+    proposal. An answer that lacks what was read (EmptyAnswer) is a refusal at plan time, also where apply tries it again: nothing is
+    approved yet, and the person looks."""
+    code = error.split(":", 1)[0]
+    return {"unchecked" if retry_later(code) and code != "EmptyAnswer" else "refusal": "%s could not be read: %s" % (what, error)}
+
+
 class UsageError(Exception):
     """An input this command cannot use. Exit 2."""
 
@@ -212,8 +221,8 @@ def render(entry, values=None, dry_run=False):
     words = ["aws", entry["service"], kebab(entry["operation"])]
     for key, value in params.items():
         flag = "--" + kebab(key)
-        if value is True:
-            words.append(flag)
+        if isinstance(value, bool):  # the AWS CLI spells a false flag --no-<flag>
+            words.append(flag if value else "--no-" + flag[2:])
         elif isinstance(value, list) and value and all(isinstance(item, (str, int)) for item in value):
             words += [flag] + [shell_word(item) for item in value]
         elif isinstance(value, (dict, list)):
@@ -472,10 +481,12 @@ class Context:
 
     def keep_recovery(self, rid, saved):
         """Save what the resource's first write replaces, as a JSON file beside execution.json, before that write is sent. True once
-        saved (a resumed run keeps the first record: by then a write may have changed the resource); False when it cannot be saved,
-        with the resource halted as failed and nothing sent. With RECOVERY_RECORD set, write() sends nothing until this succeeded."""
+        saved; False when it cannot be saved, with the resource halted as failed and nothing sent. Once a write may have reached AWS, a
+        resumed run keeps the first record: the resource may no longer be what it was. Until then each run saves it again, so a run
+        that follows a refused write does not act with an earlier run's copy of the resource. With RECOVERY_RECORD set, write() sends
+        nothing until this succeeded."""
         rec = self.record(rid)
-        if rec.get("recovery"):
+        if rec.get("recovery") and resource_started(rec):
             return True
         safe = re.sub(r"[^\w.-]", "_", rid)  # an ID that needed changing gets a short hash of itself, so two IDs never share a file
         path = os.path.join(os.path.dirname(self.path), "recovery-%s.json" % (
@@ -487,9 +498,16 @@ class Context:
         except OSError as fault:
             self.halt(rid, "the recovery record %s could not be saved (%s), so nothing was sent" % (path, fault), False)
             return False
-        rec["recovery"] = {"path": path, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "saved_at": moment}
+        rec["recovery"] = {"path": path, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "saved_at": moment,
+                           "run": len(self.execution.get("runs") or [])}
         self.save()
         return True
+
+    def recovery_stale(self, rid):
+        """Whether an earlier run saved the resource's recovery record and no write may have reached AWS since: the resource may have
+        changed, so a handler of a state reached without a write reads it and saves the record again before it sends one."""
+        rec = self.record(rid)
+        return bool(rec.get("recovery")) and not resource_started(rec) and rec["recovery"].get("run") != len(self.execution.get("runs") or [])
 
     def expired(self, rid, rec):
         """Whether the plan expired before this resource's first write; the resource is then stopped. Asked at each resource's first
@@ -1036,6 +1054,7 @@ def main(argv=None):
 # CloudFront compression: the skill's definitions the skeleton reads. The change is the hosted CloudFront compression fixer's (Compress on
 # every cache behaviour; Managed-CachingOptimizedForUncompressedObjects swapped for Managed-CachingOptimized; gzip and brotli turned on in
 # a custom cache policy; legacy cache settings with every TTL above 0 moved to a cache policy made from them; tags), made more safely: a
+# legacy behaviour that already compresses left as it is, a
 # wider live check, the configurations saved before the first write, each write sent once with the ETag read before it (IfMatch), and a
 # lost answer reconciled from AWS.
 SKILL_ID, FIXER_ID = "co-cloudfront-compression", "cloudfront-compression"
@@ -1115,7 +1134,7 @@ STEPS = (
               "answer without a `Quantity` that matches `Items` is no answer: stop, and read it again later.",
      "permission": "`cloudfront:ListDistributionsByCachePolicyId`"},
     {"id": "custom_policies", "title": "Find a cache policy made from the same legacy settings",
-     "when": "plan and apply, when a behaviour's legacy cache settings, every TTL above 0, move to a cache policy",
+     "when": "plan and apply, when the legacy cache settings of a behaviour that does not compress yet, every TTL above 0, move to a cache policy",
      "service": "cloudfront", "operation": "ListCachePolicies", "params": {"Type": "custom"},
      "check": "such a policy is named `cloudfix-cache-policy-`, the SHA-256 of the behaviour's legacy settings, a hyphen and a number. One with the "
               "same TTLs, headers, cookies and query strings, and gzip and brotli on, is used as it is; otherwise step 8 makes one, numbered one "
@@ -1389,6 +1408,12 @@ class Changes:
     def __init__(self, ctx, rid):
         self.ctx, self.rid = ctx, rid
         self.lists, self.configs, self.updates, self.creates, self.reuses = {}, {}, {}, {}, {}
+        self.later = False  # the read that stopped the plan may answer on a later run: plan then writes nothing, instead of refusing
+
+    def unread(self, what, error):
+        """(None, why) for a read that failed."""
+        self.later = "unchecked" in unread(what, error)
+        return None, "%s: %s" % (what, error)
 
     def listed(self, step_id):
         if step_id not in self.lists:
@@ -1405,7 +1430,7 @@ class Changes:
             return self.legacy(path, behaviour, row)
         managed, why = self.listed("managed_policies")
         if why:
-            return None, "the managed cache policies could not be listed: %s" % why
+            return self.unread("the managed cache policies could not be listed", why)
         known = {policy.get("Id"): policy.get("CachePolicyConfig") or {} for policy in managed}
         if pid not in known:
             return self.custom(path, pid, row)
@@ -1429,7 +1454,7 @@ class Changes:
             self.configs[pid] = read_policy(self.ctx, self.rid, pid)
         config, etag, error = self.configs[pid]
         if error:
-            return None, "cache policy %s could not be read: %s" % (pid, error)
+            return self.unread("cache policy %s could not be read" % pid, error)
         if config is None:
             return None, "cache policy %s, which cache behaviour %s uses, does not exist" % (pid, path)
         name = config.get("Name")
@@ -1443,7 +1468,7 @@ class Changes:
         if pid not in self.updates:
             others, more, error = read_users(self.ctx, self.rid, pid)
             if error:
-                return None, "the distributions that use cache policy %s could not be listed: %s" % (name, error)
+                return self.unread("the distributions that use cache policy %s could not be listed" % name, error)
             target = json.loads(json.dumps(config))
             target.setdefault("ParametersInCacheKeyAndForwardedToOrigin", {}).update(EnableAcceptEncodingGzip=True, EnableAcceptEncodingBrotli=True)
             self.updates[pid] = {"id": pid, "name": name, "etag": etag, "config": config, "target": target, "shared_with": others,
@@ -1454,8 +1479,10 @@ class Changes:
 
     def legacy(self, path, behaviour, row):
         """Legacy cache settings: with every TTL above 0 they move to a cache policy made from them, as the hosted fixer does; otherwise
-        only Compress changes."""
-        if not all(isinstance(behaviour.get(key), (int, float)) and not isinstance(behaviour.get(key), bool) and behaviour[key] > 0 for key in TTL_KEYS):
+        only Compress changes. A behaviour that already compresses keeps its legacy settings: it needs no change, and a cache policy made
+        for it would count toward the account's quota of custom cache policies (the hosted fixer moves it too)."""
+        if row["compress_before"] is True or not all(
+                isinstance(behaviour.get(key), (int, float)) and not isinstance(behaviour.get(key), bool) and behaviour[key] > 0 for key in TTL_KEYS):
             row["legacy_kept"] = True
             return row, None
         why = legacy_refusal(path, behaviour)
@@ -1469,7 +1496,7 @@ class Changes:
         if key not in self.creates and key not in self.reuses:
             policies, why = self.listed("custom_policies")
             if why:
-                return None, "the custom cache policies could not be listed: %s" % why
+                return self.unread("the custom cache policies could not be listed", why)
             prefix = POLICY_PREFIX + digest + "-"
             named = [policy for policy in policies if str((policy.get("CachePolicyConfig") or {}).get("Name") or "").startswith(prefix)]
             same = next((policy for policy in reversed(named) if policy_key(policy.get("CachePolicyConfig") or {}) == policy_key(config)), None)
@@ -1504,13 +1531,13 @@ def plan_resource(ctx, finding, rid):
         return dict(entry, refusal="the finding's parameters name distribution %s, not %s" % (parameters.get("distribution_id"), rid))
     config, etag, error = read_distribution(ctx, rid)
     if error:
-        return dict(entry, refusal="the distribution could not be read: %s" % error)
+        return dict(entry, **unread("the distribution", error))
     if config is None:
         return dict(entry, refusal="the distribution no longer exists")
     entry.update(arn="arn:%s:cloudfront::%s:distribution/%s" % (partition(ctx.plan), ctx.plan["account"], rid), etag=etag, current=config)
     tags, error = read_tags(ctx, rid, entry["arn"])
     if error:
-        return dict(entry, refusal="the distribution's tags could not be read: %s" % error)
+        return dict(entry, **unread("the distribution's tags", error))
     entry["tags"] = tags
     refusal = tag_refusal(tags)
     if refusal:
@@ -1519,7 +1546,7 @@ def plan_resource(ctx, finding, rid):
     for path, behaviour in behaviours(target):
         row, refusal = work.behaviour(path, behaviour)
         if refusal:
-            return dict(entry, refusal=refusal)
+            return dict(entry, **{"unchecked" if work.later else "refusal": refusal})
         rows.append(row)
     entry.update(target=target, behaviors=rows, policy_updates=list(work.updates.values()), policy_creates=list(work.creates.values()),
                  policy_reuses=list(work.reuses.values()))
@@ -1543,7 +1570,8 @@ def behaviour_line(row):
         return "%s, and its legacy cache settings move to the %s cache policy %s" % (before, "new" if row["change"] == "create" else "existing",
                                                                                    row["policy_after_name"])
     if row["legacy_kept"]:
-        return "%s; its legacy cache settings stay (a TTL is 0, so they do not move to a cache policy)" % before
+        return "%s; its legacy cache settings stay (%s)" % (before, "it needs no change" if row["compress_before"] is True else
+                                                               "a TTL is 0, so they do not move to a cache policy")
     return "%s; its cache policy %s already has gzip and brotli" % (before, row["policy_name"] or row["policy_before"])
 
 

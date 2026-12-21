@@ -12,10 +12,10 @@ The fixer needs Python 3.9 or later and AWS CLI v2; AWS CloudShell has both. `ap
 
 ## What the fixer does
 
-1. `plan --assessment <response.json> --database-arn <arn> --out <new dir>` checks the account, the finding's age and the database live, and writes `plan.json` and `plan.md`: what is deleted, the final snapshot's name, the estimate and when the finding was made, the writes AWS cannot dry-run, the identifier to type, and the commands below filled in. It prints the plan's SHA-256.
+1. `plan --assessment <response.json> --database-arn <arn> --out <new dir>` checks the account, the finding's age and the database live, and writes `plan.json` and `plan.md`: what is deleted, the final snapshot's name, the estimate and when the finding was made, the writes AWS cannot dry-run, the identifier to type, and the commands below filled in. It prints the plan's SHA-256. If a read gets no answer (a throttle, a server error), `plan` writes nothing and exits 3: run the same command again later; the same `--out` folder is still empty, so it can be used again.
 2. `apply --plan <dir>/plan.json --approve <SHA-256> --confirm-name "<the identifier the person typed>" --approval-text-file - <<'CLOUDFIX_APPROVAL_END'`, followed by the person's words and a line `CLOUDFIX_APPROVAL_END`, refuses an identifier that differs (when an instance and a cluster of one plan share an identifier, each is typed with its kind, `instance:<identifier>` or `cluster:<identifier>`, since RDS keeps the two apart), checks that the plan is the one approved and not older than 24 hours, checks the finding's age and the database again, saves its configuration as the recovery record (`recovery-<ARN>-<short hash>.json` beside `execution.json`, every character of the ARN other than letters, digits, `.`, `_` and `-` written as `_`), deletes it with a final snapshot, waits until the database is gone and the snapshot is `available`, and tags the snapshot with the saved configuration. A read replica takes no final snapshot, so it is snapshotted first and deleted only once that snapshot is `available`, read again just before the delete. An Aurora cluster's members are deleted first, each once, and the cluster is deleted with its final snapshot only when no member is left; a Multi-AZ DB cluster (engine `mysql` or `postgres`) is deleted with its instances by `DeleteDBCluster` alone, as the hosted fixer does. Each step is recorded in `execution.json` before the next, so running `apply` again continues where it stopped without repeating a write. Exit 3 means "still in progress, run it again"; a delete and its snapshot take minutes. After 6 hours in one waiting state (a database still `deleting` or `backing-up`, a snapshot still `creating`, members still `deleting`), `apply` exits 1 with what it waits for: check it in AWS, then run `apply` again, which continues. The quoted heredoc passes the person's words to the fixer unchanged; inside `"..."` the shell would expand `$` and backticks in them.
 3. `status` reports, from AWS and `execution.json` only, where the run is and what to do next. A verified database is `done` only while AWS shows it gone (its snapshot is yours to delete): a live read that fails exits 3 (or 1 when the error will not clear), and the database still there exits 1 with the reason. If the account check itself gets a throttle or a server error, `apply` and `status` change and read nothing, exit 3 and list the databases as `execution.json` records them.
-4. `cleanup` deletes nothing; for a deleted database it answers `done` (exit 0), on every run. The final snapshot is the only copy of the deleted database. Delete it yourself (`aws rds delete-db-snapshot --db-snapshot-identifier <snapshot-id> --region <region>`, or `aws rds delete-db-cluster-snapshot --db-cluster-snapshot-identifier <snapshot-id> --region <region>` for a cluster) once the database is surely not needed; it is billed until then.
+4. `cleanup` deletes nothing; for a deleted database it answers `done` (exit 0), on every run. The final snapshot is the lasting copy of the deleted database: the automated backups AWS keeps expire with their retention period. Delete it yourself (`aws rds delete-db-snapshot --db-snapshot-identifier <snapshot-id> --region <region>`, or `aws rds delete-db-cluster-snapshot --db-cluster-snapshot-identifier <snapshot-id> --region <region>` for a cluster) once the database is surely not needed; it is billed until then.
 
 ## What a run by hand loses
 
@@ -37,11 +37,12 @@ The fixer changes nothing, and the finding stays a proposal, when:
 
 After approval, `apply` stops (`stopped`) before the first delete if the database differs in any way from what the plan recorded, the finding has turned 24 hours old, or a snapshot with the plan's name already exists before the run made one (for a read replica too: the run then takes no snapshot of its own). A read replica stopped after its snapshot was taken keeps that snapshot, and `reason` and `cleanup` name it: it is billed until you delete it. For a cluster, the members read just before the recovery record is saved must match the cluster's members, each with its class; otherwise nothing is sent and `apply` exits 1. It plans nothing on its own: assess and plan again.
 
-Once an Aurora cluster's members are being deleted, the run never stops half-way on the finding's age: the person approved the whole deletion. A change that needs the person (deletion protection turned on, a member added, the refusal tag, a changed configuration), or AWS refusing a member's delete, halts the run with the members already deleted named in `reason`; the cluster and its data are kept, and `apply` continues once the change is resolved. A busy cluster or member makes it wait. A member deleted by someone else in the meantime, which neither the members read nor the cluster lists any more, counts as gone (`members_gone` in `execution.json`) and the run goes on to the cluster's delete; its saved configuration stays in the recovery record.
+Once an Aurora cluster's members are being deleted, the run never stops half-way on the finding's age: the person approved the whole deletion. A change that needs the person (deletion protection turned on, a member added, the refusal tag, a changed configuration; not a new engine version, which AWS can apply by itself between two deletes), or AWS refusing a member's delete, halts the run with the members already deleted named in `reason`; the cluster and its data are kept, and `apply` continues once the change is resolved. A busy cluster or member makes it wait. A member deleted by someone else in the meantime, which neither the members read nor the cluster lists any more, counts as gone (`members_gone` in `execution.json`) and the run goes on to the cluster's delete; its saved configuration stays in the recovery record.
 
 ## Recovery
 
 - Until the delete is sent, the database is unchanged; for a read replica, only its snapshot was made.
+- The recovery record is saved before the first write. When a run ends before anything was sent (a busy member, a first delete that AWS refused), the next run reads the database again and saves the record again, so the record is of the database as it is when the first delete goes out. Once a write may have reached AWS, the record is kept as it is.
 - An Aurora cluster whose members are deleted keeps its storage and data until the cluster's own delete. To keep it after all, add an instance to it with a member's saved values from the recovery record (`<engine>` is `configuration.Engine`, `<instance-class>` the member's `DBInstanceClass` in `member_configurations`):
 
   ```sh
@@ -63,7 +64,8 @@ Once an Aurora cluster's members are being deleted, the run never stops half-way
   ```
 
   Either is a new database with a new endpoint; applications must be pointed at it.
-- Automated backups are deleted with the database, as AWS does by default, so point-in-time restore ends with the delete. The final snapshot is the recovery point.
+- The delete of an instance or a cluster is sent with `--no-delete-automated-backups`, so AWS keeps the database's automated backups until their retention period ends, and a point-in-time restore (`aws rds restore-db-instance-to-point-in-time`, `aws rds restore-db-cluster-to-point-in-time`) stays possible until then. This matters when the final snapshot fails: by default AWS deletes the automated backups with the database, and nothing would be left to restore from. AWS can bill the kept backups' storage until they expire; `plan.md` gives the command that deletes them earlier. A database with a backup retention of 0 days has none. A read replica's automated backups, if it has any, are deleted with it: its own snapshot is checked `available` before the delete. The final snapshot is the lasting recovery point.
+- AWS refuses the delete (`DBInstanceAutomatedBackupQuotaExceeded`, `DBClusterAutomatedBackupQuotaExceededFault`) when the Region already holds as many retained automated backups as its quota allows: nothing changed. Delete a retained automated backup that is not needed, then run `apply` again. An Aurora cluster whose members are already deleted keeps its data until then.
 - A lost answer is reconciled from AWS: the snapshot by its name, the delete by the database or member being `deleting` or gone. If AWS shows neither after a few minutes, the database is `failed`: nothing more is sent from this plan. The one exception is an Aurora member still `available` after a lost delete: its delete is sent again, since stopping would leave the cluster with some members deleted.
 - AWS refusing a write (a permission, a busy database, a throttle) changes nothing: `apply` sends it again on the next run, after the checks. A busy database or a throttle exits 3, "run it again later", for up to 6 hours in one state; after that it exits 1 with the reason, for the person to look. A denied permission or a snapshot quota (`SnapshotQuotaExceeded`) exits 1 until it is resolved.
 - A failed read changes nothing. An answer without its list (`DBInstances`, `DBClusters`, a snapshot list or `GlobalClusters`), or a database or snapshot answer with an empty list, is a failed read (`EmptyAnswer`): never "gone", "no member" or "in no global database". A throttle, a server error or no answer exits 3: run it again. Any other error (a denial, a parameter AWS or the CLI rejects, missing credentials) gives the same answer on every run, so `apply` exits 1 with the reason: read it before running anything again. The same holds for a write the AWS CLI did not send.
@@ -74,7 +76,8 @@ Once an Aurora cluster's members are being deleted, the run never stops half-way
 
 - The finding must be no older than 24 hours, the person types the database's identifier, and deletion protection is refused; the hosted fixer checks none of these at fix time.
 - The final snapshot of a standalone instance is waited for and tagged with the saved configuration; the hosted fixer neither waits for it nor tags it.
-- An Aurora cluster's members are deleted once each and reconciled from their state; the hosted fixer runs a child automation per member.
+- The automated backups of an instance or a cluster are kept until their retention period ends; the hosted fixer lets AWS delete them with the database.
+- An Aurora cluster's members are deleted once each, readers before the writer, and reconciled from their state; the hosted fixer runs a child automation per member.
 - Before deleting a cluster it refuses a replica or a cluster with replicas, and a member that is not `available`.
 - Before the first write the database's configuration is saved as a recovery record. Each write is sent once and reconciled from AWS after a lost answer.
 - The snapshot's name is `cloudfix-ai-<identifier>-<plan ID>` and its tags are `cloudfix-ai:*`, so hosted CloudFix does not count the change as its own.
@@ -141,12 +144,12 @@ aws rds create-db-snapshot --db-instance-identifier <instance-id> --db-snapshot-
 Runs: apply, for an instance that is not a read replica, with the identifier typed back.
 
 ```sh
-aws rds delete-db-instance --db-instance-identifier <instance-id> --final-db-snapshot-identifier <snapshot-id> --region <region>
+aws rds delete-db-instance --db-instance-identifier <instance-id> --final-db-snapshot-identifier <snapshot-id> --no-delete-automated-backups --region <region>
 ```
 
-- Check: it answers with the `DBInstance` in `deleting`. AWS cannot undo it: a database restored from the snapshot is a new instance.
+- Check: it answers with the `DBInstance` in `deleting`. AWS cannot undo it: a database restored from the snapshot is a new instance. `--no-delete-automated-backups` keeps the instance's automated backups until their retention period ends: without it AWS deletes them with the instance, and a final snapshot that then fails leaves nothing to restore from.
 - Permission: `rds:DeleteDBInstance`, and `rds:CreateDBSnapshot` for the final snapshot
-- If it fails: `InvalidDBInstanceState`: nothing changed; run it again once the instance is `available`. A lost answer: do not send it again; step 2 shows whether the instance is `deleting` or gone.
+- If it fails: `InvalidDBInstanceState`: nothing changed; run it again once the instance is `available`. `DBInstanceAutomatedBackupQuotaExceeded`: nothing changed; delete a retained automated backup that is not needed, then run it again. A lost answer: do not send it again; step 2 shows whether the instance is `deleting` or gone.
 
 ### 6. Delete the read replica
 
@@ -233,12 +236,12 @@ aws rds delete-db-instance --db-instance-identifier <member-id> --region <region
 Runs: apply, once an Aurora cluster has no member, or at once for a Multi-AZ DB cluster, with the identifier typed back.
 
 ```sh
-aws rds delete-db-cluster --db-cluster-identifier <cluster-id> --final-db-snapshot-identifier <snapshot-id> --region <region>
+aws rds delete-db-cluster --db-cluster-identifier <cluster-id> --final-db-snapshot-identifier <snapshot-id> --no-delete-automated-backups --region <region>
 ```
 
-- Check: it answers with the `DBCluster` in `deleting`. A Multi-AZ DB cluster's instances are deleted with it. AWS cannot undo it: a cluster restored from the snapshot is a new cluster.
+- Check: it answers with the `DBCluster` in `deleting`. A Multi-AZ DB cluster's instances are deleted with it. AWS cannot undo it: a cluster restored from the snapshot is a new cluster. `--no-delete-automated-backups` keeps the cluster's automated backups until their retention period ends: without it AWS deletes them with the cluster, and a final snapshot that then fails leaves nothing to restore from.
 - Permission: `rds:DeleteDBCluster`, and `rds:CreateDBClusterSnapshot` for the final snapshot
-- If it fails: `InvalidDBClusterStateFault`: nothing changed; run it again once the cluster is `available`. A lost answer: do not send it again; step 14 shows whether the cluster is `deleting` or gone.
+- If it fails: `InvalidDBClusterStateFault`: nothing changed; run it again once the cluster is `available`. `DBClusterAutomatedBackupQuotaExceededFault`: nothing changed; delete a retained automated backup that is not needed, then run it again. A lost answer: do not send it again; step 14 shows whether the cluster is `deleting` or gone.
 
 ### 14. Wait for the cluster's delete
 
