@@ -588,6 +588,16 @@ def reduce_metrics(holder, billing):
     tiers = {tier: float(to_fixed(sum(first_value(series.get(("sizes", "BucketSizeBytes", t))) for t in types) / GIB, 2)) for tier, types in TIERS}
     archived = math.floor(sum(first_value(series.get(("sizes", "BucketSizeBytes", t))) for t in OVERHEAD_TYPES) / (32 * 1024) + 0.5)
     reduced = {"objectCount": points[-1][1] if points else None, "archivedObjectCount": archived, "tiers": tiers, "fault": None}
+    # The tier reduction rounds tiny payloads to zero and uses zero for absent series.
+    # Retain the distinction for coverage without changing the cost model.
+    sizes = [first_value(series[key]) for key in series
+             if key[0] == "sizes" and key[2] not in OVERHEAD_TYPES and series[key]["values"]]
+    if not points:
+        reduced["missingMetrics"] = "No object count was returned."
+    elif not sizes:
+        reduced["missingMetrics"] = "No payload size was returned."
+    elif reduced["objectCount"] == 0 and any(size > 0 for size in sizes):
+        reduced["missingMetrics"] = "The zero object count conflicts with a positive payload size."
     if billing:
         start, end = holder["windows"].get("billed", (None, None))
         for key, storage_type in (("standardGbBilled", "StandardStorage"), ("standardIaGbBilled", "StandardIAStorage")):
@@ -851,7 +861,7 @@ def assess_row(bucket, present, reads, reduced, resource, boundary):
     if not present:
         return stop("ResourceExists", "fail", {"resourceId": bucket}, "The regional bucket listing does not hold %s." % bucket)
     checks.append(("ResourceExists", "pass", {"resourceId": bucket}, None))
-    if reads.get("unread"):  # an empty bucket: the configuration was not read, and the row stops at HasObjectMetrics below
+    if reads.get("unread"):  # zero rounded size: the configuration was not read, and the row stops at HasObjectMetrics below
         checks += [(name, "not_evaluated", None, "Not read: the size metrics show 0.00 GiB in every storage class, so HasObjectMetrics cannot pass.") for name in CHECK_NAMES[2:8]]
         return assess_metrics(bucket, reduced, resource, checks, quals, stop)
     lifecycle, config = reads.get("lifecycle", {}), reads.get("intelligent-tiering", {})
@@ -919,6 +929,8 @@ def assess_metrics(bucket, reduced, resource, checks, quals, stop):
     except KeyError:
         return stop("HasObjectMetrics", "not_evaluated", value, "Not run: the economic row this check needs is missing.")
     value["metricGaps"] = gaps
+    if reduced.get("missingMetrics"):
+        return stop("HasObjectMetrics", "not_evaluated", dict(value, reason=reason), reduced["missingMetrics"])
     if reason:
         return stop("HasObjectMetrics", "fail", dict(value, reason=reason), "Object metrics do not support the estimate: %s." % reason)
     checks.append(("HasObjectMetrics", "pass", value, None))
@@ -1208,13 +1220,15 @@ def run(args):
             read_problem = ("error", r["fault"], dict(METRICS_READ, region=region), metrics[bucket]["refs"])
         if not rejected and read_problem is None and in_listing and r is None:
             read_problem = ("needs_evidence", "The GetMetricData responses for this bucket were not supplied.", metrics[bucket]["missing"])
+        if checks[-1][:2] == ("HasObjectMetrics", "not_evaluated") and r and r.get("missingMetrics") and not read_problem:
+            read_problem = ("needs_evidence", r["missingMetrics"], dict(METRICS_READ, region=region), metrics[bucket]["refs"])
         problem = read_problem or problem  # a failed or missing read names the next read before any economics input
         decision = "not_recommended" if rejected else problem[0] if problem else "recommended"
         finding = {"id": row_id, "resource": {"id": bucket, "type": RESOURCE_TYPE, "region": region}, "decision": decision, "checks": check_rows(checks)}
         if decision == "recommended":
             finding["recommendation"] = {"action": "transition_to_intelligent_tiering", "parameters": {"resourceId": bucket, "bucketName": bucket, "sitRuleName": RULE_NAME}}
         elif problem and not rejected and not (economics_problem and problem[1] == economics_problem["message"]):  # the run-level issue covers those rows
-            issues.append(dict({"kind": "read_error" if problem[0] == "error" else "missing_evidence", "stage": "costing" if economic_row and not resource else "collection", "resource_id": bucket, "message": problem[1]},
+            issues.append(dict({"kind": "read_error" if problem[0] == "error" else "missing_evidence", "stage": "costing" if not read_problem and economic_row and not resource else "collection", "resource_id": bucket, "message": problem[1]},
                                **({"request": problem[2]} if problem[2] else {}), **({"evidence_refs": problem[3]} if problem[3:] else {})))
         if rejected and not any(status == "fail" for name, status, _, _ in checks if name not in ("NetSavingsAfterObjectFees", "MinimalSavings", "MaximumSavings")):
             finding["technical_eligibility"] = "eligible"
