@@ -118,6 +118,6 @@ Then give the customer the report in the guide's layout: estimated savings first
 
 `execution_status` is always `not_executed`; savings are estimates, never realized savings.
 
-Prepare the change without asking: for each recommended volume (snapshot, move the snapshot to the archive tier, delete the volume) write the proposal of `references/change-proposal.md` with its estimate, never as a realized saving (a local patch, script or procedure for whoever holds write access; a pull request only when asked). Run none of it. Give every other volume its next read. On a long run, report progress and the elapsed time.
+Prepare the change without asking: for each recommended volume (snapshot; move the snapshot to the archive tier for an st1, sc1 or standard volume; delete the volume) write the proposal of `references/change-proposal.md` with its estimate, never as a realized saving (a local patch, script or procedure for whoever holds write access; a pull request only when asked). Run none of it. To make it by hand after the person approves it, `references/fix-guide.md` lists the fixer's commands and what a run by hand loses. Give every other volume its next read. On a long run, report progress and the elapsed time.
 
 For each recommended volume read `references/change-proposal.md`, prepare the proposal as a separate document and do not execute it. If the user explicitly asked for native-shaped output or a replay packet, read `references/native-projection.md` and reference the saved projection through the optional `source_output` field.

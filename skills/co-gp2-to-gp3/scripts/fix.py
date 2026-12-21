@@ -7,15 +7,17 @@ and its next action is the person's approval, not a rerun. Exit 1: refused or fa
 
 # --- shared fix skeleton (identical in every CloudFix fix script) ---
 # Reads these skill definitions from below the end marker: SKILL_ID, FIXER_ID, RESOURCES_KEY, ID_KEY, ALLOWED_READS,
-# ALLOWED_WRITES, STEPS, PLACEHOLDERS, STATES, TERMINAL_STATES, ACT_NOW_STATES, RECOVERY, RETRY_LATER, MAX_FINDING_AGE, CLEANUP_NOTE, and
-# the functions plan_resource, describe_resource, resource_values, HANDLERS (one per state), status_resource,
-# cleanup_resource and next_action.
+# ALLOWED_WRITES, STEPS, PLACEHOLDERS, STATES, TERMINAL_STATES, ACT_NOW_STATES, RECOVERY, RETRY_LATER, MAX_FINDING_AGE, CLEANUP_NOTE,
+# RECOVERY_RECORD, PLAN_OPTIONS, APPLY_OPTIONS, and the functions plan_resource, describe_resource, resource_values, HANDLERS (one per
+# state), status_resource, cleanup_resource and next_action.
+# A plan entry may carry `confirm_name` (apply needs it typed back as --confirm-name) and `confirmations` ({option: why}: apply needs
+# each option, one of APPLY_OPTIONS). A step may carry `iam` (the IAM actions of a write), `manual` (a step only a person runs) and `kinds`
+# (the plan lists it only for an entry whose `variant` is one of them; the guide lists every step).
 import argparse
 import datetime
 import errno
 import hashlib
 import json
-import math
 import os
 import re
 import shlex
@@ -38,10 +40,12 @@ PLAN_LIFETIME = datetime.timedelta(hours=24)
 POLL_SECONDS = 15
 DEFAULT_WAIT_MINUTES = 15
 LOST_CODES = ("CLIError",)  # no answer from AWS (a timeout, a dropped connection): AWS may or may not have acted
-SERVER_ERRORS = ("InternalError", "InternalFailure", "ServiceUnavailable", "Unavailable", "RequestTimeout", "RequestTimeoutException")  # AWS may have acted
+SERVER_ERRORS = ("InternalError", "InternalFailure", "InternalFailureException", "ServiceUnavailable", "Unavailable", "RequestTimeout",
+                 "RequestTimeoutException")  # AWS may have acted
 NOT_SENT = "CLINotSent"  # the AWS CLI stopped before sending (bad parameters, configuration or credentials): nothing reached AWS
 DENIED_CODES = ("UnauthorizedOperation", "AccessDenied", "AccessDeniedException")
 TRANSIENT_CODES = LOST_CODES + SERVER_ERRORS + ("RequestLimitExceeded", "Throttling", "ThrottlingException")  # NOT_SENT is not: credentials or parameters do not mend on a rerun
+API_REGIONS = {"global": "us-east-1"}  # a finding of a global service (CloudFront) is called in the Region its API signs in
 END_WORD = "CLOUDFIX_APPROVAL_END"  # the end of the person's words in plan.md's heredoc: a word they are unlikely to write on a line of its own
 PLAN_AGAIN = "run plan again later, with the same command; nothing was written"  # a plan with a read a later run may answer
 CALLS = []  # every AWS call this process made, in the evidence-record shape of the assessment scripts
@@ -58,6 +62,15 @@ def retry_later(code):
     """An error a later run may not get: no answer, a server error, a throttle, or the skill's RETRY_LATER. Any other code (a denial,
     a parameter AWS or the CLI rejects, missing credentials, a resource AWS does not know) gives the same answer on every run, so it is final."""
     return lost_code(code) or code in TRANSIENT_CODES or code in RETRY_LATER
+
+
+def unread(what, error):
+    """A read of plan_resource that failed, as the entry's field: `unchecked` when a later run may get an answer (a throttle, a server
+    error, no answer), so plan writes nothing and its next action is "plan again"; otherwise `refusal`, which sends the person to the
+    proposal. An answer that lacks what was read (EmptyAnswer) is a refusal at plan time, also where apply tries it again: nothing is
+    approved yet, and the person looks."""
+    code = error.split(":", 1)[0]
+    return {"unchecked" if retry_later(code) and code != "EmptyAnswer" else "refusal": "%s could not be read: %s" % (what, error)}
 
 
 class UsageError(Exception):
@@ -106,7 +119,8 @@ def iso(moment):
 
 
 def kebab(name):
-    return re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower()
+    """An API name as the AWS CLI spells it: ModifyDBCluster is modify-db-cluster, DBClusterIdentifier is --db-cluster-identifier."""
+    return re.sub(r"([a-z\d])([A-Z])", r"\1-\2", re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1-\2", name)).lower()
 
 
 class Replay:
@@ -185,8 +199,9 @@ def fill(template, values):
     return template
 
 
-def unfilled(value):
-    return bool(re.search(r"<[a-z-]+>", json.dumps(value)))
+def unfilled(template, values):
+    """The placeholders of a STEPS template that have no value. Only the template is read: a value may hold any text (a tag `<none>`)."""
+    return sorted(name for name in set(re.findall(r"<([a-z-]+)>", json.dumps(template))) if values.get(name) is None)
 
 
 def step(step_id):
@@ -207,8 +222,8 @@ def render(entry, values=None, dry_run=False):
     words = ["aws", entry["service"], kebab(entry["operation"])]
     for key, value in params.items():
         flag = "--" + kebab(key)
-        if value is True:
-            words.append(flag)
+        if isinstance(value, bool):  # the AWS CLI spells a false flag --no-<flag>
+            words.append(flag if value else "--no-" + flag[2:])
         elif isinstance(value, list) and value and all(isinstance(item, (str, int)) for item in value):
             words += [flag] + [shell_word(item) for item in value]
         elif isinstance(value, (dict, list)):
@@ -224,6 +239,22 @@ def commands(entry, values=None):
     if entry.get("dry_run_of"):
         return [render(step(name), values, dry_run=True) for name in entry["dry_run_of"]]
     return [render(entry, values)]
+
+
+def iam_actions(entry):
+    return list(entry.get("iam") or ["%s:%s" % (entry["service"], entry["operation"])])
+
+
+def dry_run_checked(entry):
+    """Whether AWS's dry run checks this write: its service takes --dry-run and a dry-run step names the same operation."""
+    named = {(step(name)["service"], step(name)["operation"]) for other in STEPS for name in other.get("dry_run_of", [])}
+    return entry["service"] in DRY_RUN_SERVICES and (entry["service"], entry["operation"]) in named
+
+
+def unchecked_permissions():
+    """The IAM actions of the writes this fixer sends that no dry run checks: a missing one shows only when its write is sent."""
+    return sorted({action for entry in STEPS if (entry.get("service"), entry.get("operation")) in ALLOWED_WRITES and not entry.get("manual")
+                   and not dry_run_checked(entry) for action in iam_actions(entry)})
 
 
 def guide_block():
@@ -370,9 +401,10 @@ def load_execution(path, plan, digest):
 class Context:
     """One command's view: the plan, the progress record, the region and profile, and the calls made so far."""
 
-    def __init__(self, plan, profile, execution=None, path=None, command=None):
+    def __init__(self, plan, profile, execution=None, path=None, command=None, options=None):
         self.plan, self.profile, self.execution, self.path, self.command = plan, profile, execution, path, command
-        self.region = plan["region"]
+        self.options = options or {}  # the command's arguments, PLAN_OPTIONS and APPLY_OPTIONS included
+        self.region = API_REGIONS.get(plan["region"], plan["region"])
         self.entries = {entry[ID_KEY]: entry for entry in plan[RESOURCES_KEY]}
         self.halted, self.reasons, self.dry_runs, self.prior = {}, {}, set(), list((execution or {}).get("calls", []))
         self.first_call = len(CALLS)
@@ -386,11 +418,18 @@ class Context:
         values.update(extra)
         return values
 
+    def params(self, step_id, rid=None, **extra):
+        """One step's parameters, filled; a placeholder with no value is a fault of this script, raised before anything is sent."""
+        entry = step(step_id)
+        values = self.values(rid, **extra)
+        missing = unfilled(entry["params"], values)
+        if missing:
+            raise RuntimeError("step %s has no value for %s" % (step_id, ", ".join("<%s>" % name for name in missing)))
+        return fill(entry["params"], values)
+
     def call(self, step_id, rid=None, dry_run=False, **extra):
         entry = step(step_id)
-        params = fill(entry["params"], self.values(rid, **extra))
-        if unfilled(params):
-            raise RuntimeError("step %s has a placeholder with no value: %s" % (step_id, json.dumps(params)))
+        params = self.params(step_id, rid, **extra)
         if dry_run:
             params = dict(params, DryRun=True)
         return aws(entry["service"], entry["operation"], params, self.region, self.profile)
@@ -441,6 +480,36 @@ class Context:
         if sending:
             self.lost(rid, sending["operation"], sending["sent_state"], sending["at"], "the run ended while it was sent", sending.get("command"))
 
+    def keep_recovery(self, rid, saved):
+        """Save what the resource's first write replaces, as a JSON file beside execution.json, before that write is sent. True once
+        saved; False when it cannot be saved, with the resource halted as failed and nothing sent. Once a write may have reached AWS, a
+        resumed run keeps the first record: the resource may no longer be what it was. Until then each run saves it again, so a run
+        that follows a refused write does not act with an earlier run's copy of the resource. With RECOVERY_RECORD set, write() sends
+        nothing until this succeeded."""
+        rec = self.record(rid)
+        if rec.get("recovery") and resource_started(rec):
+            return True
+        safe = re.sub(r"[^\w.-]", "_", rid)  # an ID that needed changing gets a short hash of itself, so two IDs never share a file
+        path = os.path.join(os.path.dirname(self.path), "recovery-%s.json" % (
+            safe if safe == rid else "%s-%s" % (safe, hashlib.sha256(rid.encode("utf-8")).hexdigest()[:8])))
+        moment = iso(now())
+        text = json.dumps({"plan_id": self.plan["plan_id"], ID_KEY: rid, "saved_at": moment, "saved": saved}, indent=1) + "\n"
+        try:
+            write_atomic(path, text)
+        except OSError as fault:
+            self.halt(rid, "the recovery record %s could not be saved (%s), so nothing was sent" % (path, fault), False)
+            return False
+        rec["recovery"] = {"path": path, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "saved_at": moment,
+                           "run": len(self.execution.get("runs") or [])}
+        self.save()
+        return True
+
+    def recovery_stale(self, rid):
+        """Whether an earlier run saved the resource's recovery record and no write may have reached AWS since: the resource may have
+        changed, so a handler of a state reached without a write reads it and saves the record again before it sends one."""
+        rec = self.record(rid)
+        return bool(rec.get("recovery")) and not resource_started(rec) and rec["recovery"].get("run") != len(self.execution.get("runs") or [])
+
     def expired(self, rid, rec):
         """Whether the plan expired before this resource's first write; the resource is then stopped. Asked at each resource's first
         write, not only when the run starts: a run can pass the expiry between two resources, or during a dry run."""
@@ -456,12 +525,16 @@ class Context:
         rec = self.record(rid)
         if self.expired(rid, rec):
             return None
+        if RECOVERY_RECORD and not rec.get("recovery"):
+            self.halt(rid, "no recovery record was saved before the first write, so nothing was sent", False)
+            return None
         if rid not in self.dry_runs and not (self.command == "apply" and rec.get("dry_run_passed")):
             stop = dry_run(self, rid)
             if stop:
                 self.halt(rid, stop[0], False, stop[1])
                 return None
         operation = step(step_id)["operation"]
+        self.params(step_id, rid, **extra)  # a script fault surfaces here, before the write is marked as sent
         if self.expired(rid, rec):  # asked again: the dry run above takes time, and a throttled one is tried again
             return None
         rec["sending"] = {"operation": operation, "sent_state": sent_state, "at": iso(now()), "command": self.command}
@@ -479,10 +552,14 @@ class Context:
         rec.pop("sending", None)
         if not before:  # AWS (or the CLI) refused it: nothing reached AWS, so the plan is no more started than before
             rec.pop("write_sent", None)
-        if code == NOT_SENT:
-            self.halt(rid, "the AWS CLI did not send %s, so nothing changed: %s" % (operation, message[:300]), False)
+        if code == NOT_SENT:  # credentials or parameters do not mend on a rerun; a parameter this AWS CLI does not know needs a newer CLI
+            outdated = "Unknown parameter" in message or "Parameter validation failed" in message
+            self.halt(rid, "the AWS CLI did not send %s, so nothing changed: %s%s" % (operation, message[:300], "; update the AWS CLI, then run apply again"
+                                                                                        if outdated else ""), False)
             return None
-        self.halt(rid, "AWS refused %s: %s: %s" % (operation, code, message), retry_later(code))
+        unchecked = not dry_run_checked(step(step_id)) and code in DENIED_CODES
+        self.halt(rid, "AWS refused %s: %s: %s%s" % (operation, code, message, " (permission %s, which no dry run checked)" % ", ".join(
+            iam_actions(step(step_id))) if unchecked else ""), retry_later(code))
         return None
 
     def check_account(self, digest):
@@ -548,21 +625,22 @@ def aggregate(states, halted=(), open_=None):
 
 def cmd_plan(args):
     assessment = read_assessment(args.assessment)
-    ids = list(dict.fromkeys(args.volume_id))
+    ids = list(dict.fromkeys(getattr(args, ID_KEY)))
     regions = {assessment["recommended"][rid]["resource"].get("region") for rid in ids if rid in assessment["recommended"]}
     if not all(isinstance(region, str) and region for region in regions):
         raise UsageError("a finding names no resource.region; the fixer acts only in the finding's region")
     if len(regions) > 1:
-        raise UsageError("the volumes are in %s; plan one region at a time" % ", ".join(sorted(map(str, regions))))
+        raise UsageError("the findings are in %s; plan one region at a time" % ", ".join(sorted(map(str, regions))))
     region = regions.pop() if regions else assessment["regions"][0]
     out = prepare_out(args.out, assessment["path"])
     created = now()
     plan = {"plan_id": uuid.uuid4().hex, "created_at": iso(created), "expires_at": iso(created + PLAN_LIFETIME), "fixer": FIXER_ID,
             "assessment": {key: assessment[key] for key in ("path", "sha256", "skill_revision", "observed_at", "status", "mode")},
-            "account": assessment["account"], "region": region, "profile": args.profile, "caller_identity": None, RESOURCES_KEY: []}
+            "account": assessment["account"], "region": region, "profile": args.profile, "caller_identity": None,
+            "unchecked_permissions": unchecked_permissions(), RESOURCES_KEY: []}
     if REPLAY is not None:
         plan["replay"] = True  # made from saved answers: a real run refuses it, and a replay refuses a real plan
-    ctx = Context(plan, args.profile)
+    ctx = Context(plan, args.profile, options=vars(args))
     identity = ctx.call("account")
     plan["caller_identity"] = identity.get("output") or identity.get("error")
     general, unchecked = None, {}  # unchecked: the resources a read could not check; then no plan is written
@@ -589,7 +667,8 @@ def cmd_plan(args):
                 unchecked[rid] = entry["unchecked"]
                 continue
         entry["steps"] = [] if entry["refusal"] or entry.get("done") else [
-            {"id": s["id"], "title": s["title"], "commands": commands(s, dict(ctx.values(), **resource_values(entry, {})))} for s in STEPS]
+            {"id": s["id"], "title": s["title"], "commands": commands(s, dict(ctx.values(), **resource_values(entry, {})))} for s in STEPS
+            if not s.get("manual") and (not s.get("kinds") or entry.get("variant") in s["kinds"])]
         plan[RESOURCES_KEY].append(entry)
     if unchecked:  # a plan that checked only some resources is not one to approve: nothing is written, and the same --out stays usable
         account = "error" in identity
@@ -615,14 +694,30 @@ def plan_markdown(plan, digest, created, path):
     lines = ["# Proposed change", "", "Plan `%s`, account %s, region %s. Nothing has changed in AWS; nothing changes until you approve this plan." % (
         plan["plan_id"], plan["account"], plan["region"]),
         "The finding was made at %s (%s ago). Run the assessment again before approving if that is too old." % (plan["assessment"]["observed_at"], human_age(age)),
-        "The plan expires at %s unless a change may already have reached AWS; after it, nothing is sent for a volume with no change that may have reached AWS." % plan["expires_at"], ""]
+        "The plan expires at %s unless a change may already have reached AWS; after it, nothing is sent for a %s with no change that may have "
+        "reached AWS." % (plan["expires_at"], RESOURCES_KEY[:-1]), ""]
+    active = [entry for entry in plan[RESOURCES_KEY] if not entry.get("refusal") and not entry.get("done")]
     for entry in plan[RESOURCES_KEY]:
         lines += ["## %s" % entry[ID_KEY], "", describe_resource(entry, plan), ""]
+        if entry in active and entry.get("confirm_name"):
+            lines += ["To approve this deletion the person types its name, `%s`, in the chat; the agent passes exactly what they typed as "
+                      "`--confirm-name`, and apply refuses any other name." % entry["confirm_name"], ""]
+        if entry in active:
+            lines += ["Apply needs `--%s`: %s" % (option.replace("_", "-"), why) for option, why in sorted((entry.get("confirmations") or {}).items())]
+            lines += [""] if entry.get("confirmations") else []
         for item in entry["steps"]:
             lines += ["%s:" % item["title"], "", "```sh"] + item["commands"] + ["```", ""]
+    if plan.get("unchecked_permissions"):
+        lines += ["No dry run checks these writes, so a missing permission shows only when the write is sent, and the run stops there: %s." %
+                  ", ".join("`%s`" % action for action in plan["unchecked_permissions"]), ""]
+    flags = "".join(' --confirm-name "<the name the person typed>"' for entry in active if entry.get("confirm_name"))
+    flags += "".join(" --%s" % option.replace("_", "-") for option in sorted({o for entry in active for o in entry.get("confirmations") or {}}))
+    # a retention date matters only to a fixer whose cleanup removes something; its CLEANUP_NOTE says how the date is used
+    retention = " [--keep-snapshot-days N]" if "--keep-snapshot-days" in CLEANUP_NOTE else ""
     lines += ["To approve, the person says so in the chat; the agent then runs:", "", "```sh",
-              "python3 %s apply --plan %s --approve %s [--keep-snapshot-days N] [--wait MINUTES] --approval-text-file - <<'%s'" % (
-                  shell_word(os.path.abspath(__file__)), shell_word(path), digest, END_WORD), "<the person's words, exactly as they wrote them>", END_WORD, "```", "",
+              "python3 %s apply --plan %s --approve %s%s%s [--wait MINUTES] --approval-text-file - <<'%s'" % (
+                  shell_word(os.path.abspath(__file__)), shell_word(path), digest, flags, retention, END_WORD), "<the person's words, exactly as they wrote them>",
+              END_WORD, "```", "",
               "The person's words go between the two lines unchanged: the quoted `'%s'` stops the shell from expanding `$`, backticks "
               "or anything else in them. A line of their words that is exactly `%s` would end the words there: then choose another end word, "
               "on both lines, that no line of their words is." % (END_WORD, END_WORD), "",
@@ -684,7 +779,17 @@ def applied(args, plan, digest, path):
     active = [e[ID_KEY] for e in plan[RESOURCES_KEY] if not e.get("refusal") and not e.get("done")]
     if not active:
         raise Refused("the plan holds nothing to change")
-    ctx = Context(plan, args.profile or plan.get("profile"), execution, path, "apply")
+    typed = args.confirm_name or []
+    for entry in plan[RESOURCES_KEY]:  # a deletion needs its name typed back, and each confirmation its option, before anything is sent
+        if entry[ID_KEY] not in active:
+            continue
+        if entry.get("confirm_name") and entry["confirm_name"] not in typed:
+            raise Refused("%s is deleted only with its name typed back: pass --confirm-name %s exactly as the person typed it%s" % (
+                entry[ID_KEY], entry["confirm_name"], " (given: %s)" % ", ".join(typed) if typed else ""))
+        for option, why in sorted((entry.get("confirmations") or {}).items()):
+            if not getattr(args, option, None):
+                raise Refused("%s needs --%s: %s" % (entry[ID_KEY], option.replace("_", "-"), why))
+    ctx = Context(plan, args.profile or plan.get("profile"), execution, path, "apply", vars(args))
     ctx.check_account(digest)
     moment = iso(now())
     if execution is None:
@@ -698,7 +803,8 @@ def applied(args, plan, digest, path):
     ctx.save()  # the progress record exists before the first write; expiry stops applying once a write may have reached AWS
     if expired:  # the run resumes for what it started; a resource with no write of its own gets none after the expiry
         for rid in active:
-            if execution[RESOURCES_KEY][rid]["state"] == STATES[0] and not resource_started(execution[RESOURCES_KEY][rid]):
+            rec = execution[RESOURCES_KEY][rid]  # any state reached with no write of its own (CloudFront's `changing` is one)
+            if rec["state"] not in TERMINAL_STATES and not resource_started(rec):
                 ctx.move(rid, "stopped", "the plan expired at %s before anything was sent for %s; nothing was sent, plan again" % (plan["expires_at"], rid))
     pending = [rid for rid in active if execution[RESOURCES_KEY][rid]["state"] not in TERMINAL_STATES]
     reason = None
@@ -809,8 +915,11 @@ def cmd_status(args):
         if row["state"] in ("refused", "done"):
             continue
         rid = row[ID_KEY]
-        row.update(status_resource(ctx, rid, ctx.entries[rid], ctx.record(rid)))
+        rec = ctx.record(rid)
+        row.update(status_resource(ctx, rid, ctx.entries[rid], rec))
         row["recovery"] = " ".join(RECOVERY.get(row["state"], ("", "")))
+        if rec.get("recovery"):
+            row["recovery_record"] = rec["recovery"]["path"]
         # status_resource's ["in_progress" or "failed", why] when AWS now could not confirm, or contradicts, the recorded state; a third item,
         # when given, is the next action (a read that failed final: AWS was not asked, so it shows nothing different)
         unconfirmed = row.pop("unconfirmed", None)
@@ -882,7 +991,7 @@ def main(argv=None):
     global REPLAY
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands_ = parser.add_subparsers(dest="command", required=True)
-    one = commands_.add_parser("plan", help="check each volume live and write plan.json and plan.md; changes nothing")
+    one = commands_.add_parser("plan", help="check each resource live and write plan.json and plan.md; changes nothing")
     one.add_argument("--assessment", required=True, help="the assessment.json the assessment wrote")
     one.add_argument("--%s" % ID_KEY.replace("_", "-"), dest=ID_KEY, action="append", required=True, help="repeat for each resource")
     one.add_argument("--out", required=True, help="a new or empty folder beside the assessment output")
@@ -894,9 +1003,13 @@ def main(argv=None):
     words.add_argument("--approval-text-file", help="a file holding the person's words, or - to read them from standard input")
     two.add_argument("--keep-snapshot-days", type=int, help="the person's retention period: cleanup may run without its own approval after it")
     two.add_argument("--wait", type=float, default=DEFAULT_WAIT_MINUTES, help="minutes to wait on AWS before exiting 3 (default %d)" % DEFAULT_WAIT_MINUTES)
+    two.add_argument("--confirm-name", action="append", help="for a deletion: the resource's name as the person typed it; repeat for each")
+    for parser_, options in ((one, PLAN_OPTIONS), (two, APPLY_OPTIONS)):
+        for flag, settings in options:
+            parser_.add_argument(flag, **dict(settings))
     three = commands_.add_parser("status", help="the recorded and the live state; changes nothing")
     three.add_argument("--plan", required=True)
-    four = commands_.add_parser("cleanup", help="delete the recovery snapshot of a verified resource, after its own approval or the retention date")
+    four = commands_.add_parser("cleanup", help="clean up the recovery point of a verified resource, after its own approval or the retention date")
     four.add_argument("--plan", required=True)
     four.add_argument("--approve", help="the plan's SHA-256, for the person's cleanup approval")
     words = four.add_mutually_exclusive_group()
@@ -951,6 +1064,8 @@ TERMINAL_STATES = ("verified", "failed", "stopped")
 ACT_NOW_STATES = ("snapshot_completed", "completed")  # the next step needs no wait on AWS
 RETRY_LATER = ("SnapshotCreationPerVolumeRateExceeded", "VolumeModificationRateExceeded")  # AWS made no change; it names when to try again
 MAX_FINDING_AGE = None  # a type change keeps the data; the live check decides
+RECOVERY_RECORD = False  # the recovery point is the snapshot, recorded in execution.json
+PLAN_OPTIONS = APPLY_OPTIONS = ()
 CLOCK_SKEW = datetime.timedelta(minutes=15)  # how much earlier than the plan an adopted snapshot or modification may have started (this machine's clock against AWS's)
 RECONCILE_GRACE = datetime.timedelta(minutes=5)  # how long after a lost answer AWS may take to show the snapshot or modification
 GP3_LIMITS = {"iops": (3000, 80000), "throughput": (125, 2000), "iops_per_gib": 500, "throughput_per_iops": 0.25, "size_gib": (1, 65536)}
@@ -1157,7 +1272,7 @@ def performance_refusal(live, target):
     iops, size = live.get("Iops"), live.get("Size")
     if not isinstance(iops, int) or isinstance(iops, bool):
         return "AWS gave no IOPS for the volume, so the target cannot be checked against it"
-    sustained = max(125, math.ceil(min(250, iops / 4)))
+    sustained = max(125, (min(iops, 1000) + 3) // 4)  # ceil(min(250, iops / 4)) in whole numbers; the shared skeleton imports no math
     if target["iops"] < iops:
         return "the target's %d IOPS is below the volume's %d gp2 IOPS" % (target["iops"], iops)
     if size > 170 and sustained < 250:  # live_refusal has checked that Size is the finding's whole size_gib
@@ -1188,7 +1303,7 @@ def plan_resource(ctx, finding, rid):
         return dict(entry, refusal=why)
     live, error = read_volume(ctx, rid)
     if error:
-        return dict(entry, **{"unchecked" if retry_later(error.split(":", 1)[0]) else "refusal": "the volume could not be read: %s" % error})
+        return dict(entry, **unread("the volume", error))
     if live is not None:
         entry["current"] = current_of(live)
         if at_target(live, target) and str(live.get("AvailabilityZone", "")).startswith(ctx.region):
@@ -1197,10 +1312,7 @@ def plan_resource(ctx, finding, rid):
     if refusal:
         return dict(entry, refusal=refusal)
     modifications, error = read_modifications(ctx, rid)
-    if error and retry_later(error.split(":", 1)[0]):
-        return dict(entry, unchecked="the modifications could not be read: %s" % error)
-    refusal = ("the modifications could not be read: %s" % error) if error else modification_refusal(modifications)
-    return dict(entry, refusal=refusal)
+    return dict(entry, **(unread("the modifications", error) if error else {"refusal": modification_refusal(modifications)}))
 
 
 def describe_resource(entry, plan):
@@ -1255,7 +1367,8 @@ def status_resource(ctx, rid, entry, rec):
             code, sid = record["error"]["code"], rec["snapshot_id"]
             report["snapshot"] = {"snapshot_id": sid, "error": code}
             if rec.get("state") == "verified" and not rec.get("snapshot_deleted") and "unconfirmed" not in report:  # the recovery point cleanup would delete
-                report["unconfirmed"] = (["failed", "AWS shows recovery snapshot %s no longer exists, though cleanup did not delete it" % sid,
+                report["unconfirmed"] = (deleting(sid) if delete_out(rec) else
+                                         ["failed", "AWS shows recovery snapshot %s no longer exists, though cleanup did not delete it" % sid,
                                           "tell the person the volume has no recovery point now; do not run cleanup, it has nothing to delete"]
                                          if code == "InvalidSnapshot.NotFound" else
                                          unreadable("recovery snapshot %s" % sid, "%s: %s" % (code, record["error"]["message"]), "ec2:DescribeSnapshots"))
@@ -1264,6 +1377,17 @@ def status_resource(ctx, rid, entry, rec):
             report["snapshot"] = {"snapshot_id": rec["snapshot_id"], "state": found.get("State"), "volume_id": found.get("VolumeId"),
                                   "deleted": bool(rec.get("snapshot_deleted"))}
     return report
+
+
+def delete_out(rec):
+    """Whether a cleanup sent DeleteSnapshot and its answer was lost, or the run ended while it was out: the delete may have reached AWS."""
+    return any((rec.get(key) or {}).get("operation") == "DeleteSnapshot" for key in ("answer_lost", "sending"))
+
+
+def deleting(sid):
+    """status's `unconfirmed` while a delete of the recovery snapshot may have reached AWS: cleanup reconciles it, with no approval needed."""
+    return ["in_progress", "a delete of recovery snapshot %s was sent and may have reached AWS; its answer was lost" % sid,
+            "run cleanup again, with the same command, to reconcile from AWS"]
 
 
 def unreadable(what, error, permission):

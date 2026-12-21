@@ -535,7 +535,8 @@ def walk_user(evidence, file, region, user, window, profile, pacer, pages=None):
     The first page is the whole window. A walk with more pages reads the rest of the window, from its start to one second past the
     last event of the first page (never past the window's end), as SLICES equal time slices, SLICE_WORKERS at a time under the
     region's one pacer, and judges them newest first. It reads the rest as the one chain of pages instead when the first page's
-    last event has no usable time, or on a replay whose evidence holds no slice of this user."""
+    last event has no usable time, when that time plus one second is not later than the window's start, or on a replay whose
+    evidence holds no slice of this user."""
     pages = {} if pages is None else pages
     first = walk_slice(evidence, file, region, user, window, profile, pacer, pages, first_page_only=True)
     oldest, judged = first.pop("oldest", None), first.pop("judged", [])
@@ -584,8 +585,9 @@ def walk_slice(evidence, file, region, user, window, profile, pacer, pages, firs
     """walk_user's chain of pages for one time window. Returns {finished, eventTime, refs}, with error and params or missing when
     a read failed or is absent, and halted: True (finished stays False) when halt() stopped it before a page.
     With first_page_only, a first page that has a NextToken and no timed match also returns {more: True, token, oldest: the EventTime
-    of its last event, judged: its events, untimed} and reads no further.
-    A slice skips the judged events: the newest slice reads that last second again, and the chain never judges a first-page event twice."""
+    of its last event, judged: its events, untimed, and error when untimed} and reads no further.
+    A slice skips the judged events, because the newest slice reads that last second again. The chain needs no judged events:
+    it starts at the first page's NextToken, so it never reads a first-page event again."""
     name = (user.get("UserName") or "").split("/")[-1]
     params = dict({"LookupAttributes": [{"AttributeKey": "Username", "AttributeValue": name}], "StartTime": window[0], "EndTime": window[1]}, **({"NextToken": token} if token else {}))
     result, seen, untimed = {"finished": False, "eventTime": None, "refs": []}, {token} if token else set(), False  # a chain that goes on from a first page has already seen that page's token
