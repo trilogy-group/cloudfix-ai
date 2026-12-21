@@ -11,7 +11,7 @@ The served definition is the contract. This file only helps you read it and buil
   "region": "<one Region>",
   "resources": [
     {"resourceId": "<as the finder's resourceId description says>",
-     "totalCost": {"annualCost": 120.0, "publicAnnualCost": 150.0},
+     "totalCost": {},
      "additionalBilling": {}}
   ],
   "aws": {"<service>": {"<field>": ["<records as the describe call returned them>"]}},
@@ -19,7 +19,9 @@ The served definition is the contract. This file only helps you read it and buil
 }
 ```
 
-The frame uses illustrative billed and public costs. Replace both figures with evidence for this resource. Include only the fields the finder accepts and supply each known amount as described below. Send it with this command only. It deletes any response file of an earlier send first. Its `jq` check stops the send when the file is not exactly one JSON object, or when the request holds a `TagList`, `Tags` or `tags` key (empty or not), or an `aws.eks.tags` entry other than `{}`: it prints `NOT SENT` and exits 1. Correct the file and run it again; never send without the check. The command sends `sent-<finderId>-<n>.json`, the checked object as `jq` wrote it (compact JSON), never the bytes of your file: keep it as the record of what CloudFix received. When `curl` fails, it prints `SEND FAILED` with curl's exit code and exits 1: CloudFix may have received the request, so read the status table before you send it again. Read `response-<finderId>-<n>.json` only when the command exits 0 and printed an HTTP status code.
+**Check each resource before sending.** Keep both objects shown above. The example shows unknown costs. If no billing rows match the resource and required charge in the specified window, send `"totalCost": {}` and omit dependent figures from `additionalBilling`. Count matching rows before summing. An empty sum or a failed lookup must never become 0. Only send 0 when the evidence establishes zero, including a measured charge that rounds to zero. For known costs, fill in both amounts as described under Costs.
+
+Send it with this command only. It deletes any response file of an earlier send first. Its `jq` check stops the send when the file is not exactly one JSON object, or when the request holds a `TagList`, `Tags` or `tags` key (empty or not), or an `aws.eks.tags` entry other than `{}`: it prints `NOT SENT` and exits 1. Correct the file and run it again; never send without the check. The command sends `sent-<finderId>-<n>.json`, the checked object as `jq` wrote it (compact JSON), never the bytes of your file: keep it as the record of what CloudFix received. When `curl` fails, it prints `SEND FAILED` with curl's exit code and exits 1: CloudFix may have received the request, so read the status table before you send it again. Read `response-<finderId>-<n>.json` only when the command exits 0 and printed an HTTP status code.
 
 ```sh
 rm -f response-<finderId>-<n>.json sent-<finderId>-<n>.json
@@ -85,13 +87,14 @@ Whenever you supply a numeric `totalCost.annualCost`, include `totalCost.publicA
 3. Follow each cost field's description for which rows count, how each row type is priced (Savings Plan, reservation and fee rows have their own rules), and where to round. Do not replace it with a general rule.
 4. Find a resource's rows by the form and case that the finder's `resourceId` description names. A DB cluster's own rows are not under its `DBClusterArn`.
 
-**Costs without a billing report.** In billed-cost mode only, if no report is readable, say so and send no resource. List each as "not assessed: no cost". Do not substitute list prices. When the report is readable but a resource lacks billing data, apply the missing-cost rule above.
+**Costs without a billing report.** In billed-cost mode, if the report is unavailable or does not cover the required window, explain the gap. After consent, send otherwise eligible resources with unknown costs as shown above. Do not substitute list prices. Apply the same rule per resource when only some rows are missing. Keep supported costs for the other resources.
 
 ## Answers
 
 | Status | Meaning | Action |
 | --- | --- | --- |
 | 200, `run.status` `complete` | Every resource has a final decision. | Report it. |
+| 200, `run.status` `partial` with `needs_evidence` | A verdict needs more evidence. | Report Partial, name the missing evidence and use only supported savings. Retry only with new evidence. |
 | 200, a finding with `outcome` `invalid_input` | One resource's input is wrong; the issue names it. | Correct that resource and send it again. |
 | 200, a finding with `outcome` `cloudfix_fault` | The issue says whether a retry helps. | Retry once only if it says so. |
 | 400 | The body breaks the schema or a rule. `errors[]` gives a JSON pointer and what was expected. | Correct exactly those fields. Set a new `observedAt` and query again, up to it, each series that runs up to the present. If the new `observedAt` is on a later UTC day, collect every series and cost again. |
