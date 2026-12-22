@@ -18,7 +18,9 @@ Every cost is the resource's usage priced at AWS list prices (On-Demand, USD); t
 
 The script reads the figures from a costs file, `--costs <file>`, which stays on this machine. Write it before `collect`, as `<run>/private/list-prices.json`:
 
-`{"<finderId>": {"<resourceId>": {"totalCost": {"annualCost": 0.0}, "additionalBilling": {}}}}`
+`{"<finderId>": {"<resourceId>": {"totalCost": {"annualCost": <annual cost in USD, such as 1234.56>}, "additionalBilling": {}}}}`
+
+Each `<...>` is a placeholder to fill in; `annualCost` is a JSON number. For a cost you could not price, see step 2 below.
 
 `<resourceId>` is the real identifier, in the form the finder's `resourceId` description names: an ARN for the RDS idle and log-export finders, the volume ID for gp3, the `DBClusterIdentifier` (or its ARN) for Aurora Standard. `totalCost` holds `annualCost` only, and `additionalBilling` is `{}` but for Aurora Standard's three figures: the script sends no other cost field, because the API refuses a field it does not know. `<run>/private/costs.json` of an earlier run of version 0.3.0 or later has this shape. Do not reuse the costs file of an earlier version: its figures are billed costs, not list prices.
 
