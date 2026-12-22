@@ -21,7 +21,7 @@ Initialize each row with `approved=undefined`, `stopProcessing=false`, `annualSa
 
 "Section 5" in this table is `references/costing.md`, which defines the metric-gap reasons, the fee function and both value objects.
 
-The thresholds are the fixed source settings listed in stage 3 of `guided.md`. The constructor supplies `50` explicitly, so generic `MINIMAL_SAVINGS` environment defaults do not override it. No tenant-config setting is consumed by this validator; native CUR discovery separately uses the tenant resource-cost threshold.
+The thresholds are the fixed source settings listed in stage 3 of `guided.md`. The constructor supplies `50` explicitly, so generic `MINIMAL_SAVINGS` environment defaults do not override it. No tenant-config setting is consumed by this validator; the finder's billing-based discovery separately uses the tenant `resourceCostThreshold`.
 
 Rule helpers are exact: enabled means `Status !== 'Disabled'`. A rule without `Filter` is global unless its deprecated rule-level `Prefix` is nonempty. With `Filter`, a truthy `Prefix` or any non-nullish `Tag` makes it nonglobal; otherwise it is global when there is no `And`, or when `And` has neither a truthy `Prefix` nor nonempty `Tags`. Size bounds alone remain global. Filter takes precedence over deprecated Prefix. Keep rule IDs only when non-nullish. `globalRuleCount` counts all enabled global rules.
 

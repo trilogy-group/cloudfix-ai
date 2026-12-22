@@ -4,13 +4,12 @@ Read this at stage 3 of `guided.md`. It holds the opt-out gate, the eight native
 
 ## Opt-out gate (all input paths)
 
-- Before marking any candidate eligible, enforce the exact **`cloudfix:dontFixIt`** opt-out across **CUR-discovered, ListUsers-discovered, explicitly selected, supplied-cost, recorded, replayed and retried** inputs.
+- Before marking any candidate eligible, enforce the exact **`cloudfix:dontFixIt`** opt-out across **ListUsers-discovered, explicitly selected, supplied-cost, recorded, replayed and retried** inputs.
 - Use current authorized ListTagsForResource evidence or an authoritative supplied protection record; recorded-only runs use the recorded observation and make no live calls.
 - A known nonempty string excludes the candidate from recommendations and totals: `"false"`, `"0"`, `"no"` and whitespace are nonempty, not boolean false. Do not trim or coerce.
 - A successful complete tag response with no exact-key tag or exact empty string clears this gate for that observation.
 - Failed, unsupported, missing, unattempted, invalid-type or incomplete tag evidence leaves protection unknown and blocks complete eligibility.
 - Keep duplicate observations before map normalization: any unsuperseded nonempty value excludes; unresolved conflicting observations remain unknown unless exclusion is already established. An explicit authoritative supersession retains the earlier observation and its timestamp.
-- Preserve historical CUR protection separately; a past CUR pass does not establish current clearance.
 
 This is a **harness safety gate**, not a new native validation row. Native tags still normalize later as specified in `receiver-and-assets.md`. A swallowed tag exception is never evidence of clearance. Keep a native projection even when harness protection excludes it. Do not remove protected/opted-out users from the full native activity scan or receiver algorithm; receiver suitability is a separate change prerequisite.
 

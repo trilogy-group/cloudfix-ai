@@ -36,7 +36,7 @@
         "account_id": {"type": ["string", "null"], "pattern": "^[0-9]{12}$", "description": "Null when identity could not be established."},
         "regions": {"type": "array", "items": {"type": "string", "minLength": 1}, "description": "Requested regions, or global. Empty only when unresolved."},
         "resource_ids": {"type": ["array", "null"], "uniqueItems": true, "items": {"type": "string", "minLength": 1}, "description": "Explicit selection, or null to discover everything in scope."},
-        "pricing_mode": {"enum": ["technical_only", "public_prices", "billing", "supplied"]}
+        "pricing_mode": {"enum": ["technical_only", "public_prices", "supplied"]}
       }
     },
     "coverage": {
@@ -71,11 +71,7 @@
       }
     },
     {
-      "if": {"properties": {"scope": {"properties": {"pricing_mode": {"const": "billing"}}}}},
-      "then": {"properties": {"findings": {"items": {"properties": {"costs": {"properties": {"basis": {"enum": ["resource_billed", "account_effective_rate", null]}}}}}}}}
-    },
-    {
-      "if": {"properties": {"scope": {"properties": {"pricing_mode": {"enum": ["public_prices", "billing", "supplied"]}}}}},
+      "if": {"properties": {"scope": {"properties": {"pricing_mode": {"enum": ["public_prices", "supplied"]}}}}},
       "then": {
         "properties": {
           "findings": {
@@ -121,7 +117,7 @@
       "additionalProperties": true,
       "properties": {
         "status": {"enum": ["calculated", "not_calculated"], "description": "calculated: annual_savings is an established number. Otherwise not_calculated, with the reason in qualifications, checks or issues."},
-        "basis": {"enum": ["public_price", "resource_billed", "account_effective_rate", "caller_supplied", null], "description": "Where the current price came from."},
+        "basis": {"enum": ["public_price", "caller_supplied", null], "description": "Where the current price came from."},
         "estimation_method": {"enum": ["configuration_projection", "model_estimate", null], "description": "configuration_projection: prices applied to the proposed configuration. model_estimate: relies on assumed behavior, ratios or mix. Neither is realized savings."},
         "currency": {"type": ["string", "null"], "pattern": "^[A-Z]{3}$"},
         "source_period": {
@@ -244,7 +240,7 @@
           }
         },
         "currency": {"type": ["string", "null"], "pattern": "^[A-Z]{3}$"},
-        "basis": {"enum": ["public_price", "resource_billed", "account_effective_rate", "caller_supplied", null]},
+        "basis": {"enum": ["public_price", "caller_supplied", null]},
         "estimation_method": {"enum": ["configuration_projection", "model_estimate", null]},
         "current_annual": {"$ref": "#/$defs/amount"},
         "target_annual": {"$ref": "#/$defs/amount"},

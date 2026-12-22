@@ -15,11 +15,10 @@ import traceback
 from decimal import Decimal, ROUND_HALF_UP
 
 # Skill constants the shared skeleton reads.
-MODE_FLAG, PRICING_MODES = "--pricing-mode", ("public_prices", "billing", "supplied")
+MODE_FLAG, PRICING_MODES = "--pricing-mode", ("public_prices", "supplied")
 RESOURCE_NOUN, EMPTY_INVENTORY_NOUN = "volume", "gp2 volumes"
 REPORT_FOOTER = "Nothing was executed; these are estimates, not realized savings. Results: `assessment.json`; evidence: `evidence/`."
-ALLOWED_READS = frozenset({("sts", "GetCallerIdentity"), ("pricing", "GetProducts"), ("ec2", "DescribeVolumes"), ("ec2", "DescribeInstances"),
-                           ("ce", "GetDimensionValues"), ("ce", "GetCostAndUsage")})  # the finder's assessment reads; aws() refuses anything else
+ALLOWED_READS = frozenset({("sts", "GetCallerIdentity"), ("pricing", "GetProducts"), ("ec2", "DescribeVolumes"), ("ec2", "DescribeInstances")})  # the finder's assessment reads; aws() refuses anything else
 
 # --- shared skeleton (identical in every CloudFix skill script) ---
 # Reads the skill constants declared above it (MODE_FLAG, PRICING_MODES, RESOURCE_NOUN, EMPTY_INVENTORY_NOUN, REPORT_FOOTER, ALLOWED_READS)
@@ -208,18 +207,6 @@ def self_check(out_dir):
                 problems.append("evidence reference does not resolve: " + reference)
     return problems
 
-LIST_PRICE_CODES = frozenset(("AccessDenied", "AccessDeniedException", "UnauthorizedOperation", "UnauthorizedException", "DataUnavailableException"))
-
-def list_price_fallback(failure):
-    """(allowed, note) under --allow-public-fallback: AWS list prices stand in for a denied read or a billing answer without a usable rate, never for
-    an error a rerun may fix (a throttle, a timeout, an expired session, unusable output) or for a read a replay folder does not hold."""
-    code = (failure.get("error") or {}).get("code")
-    if code:
-        return code in LIST_PRICE_CODES, None if code in LIST_PRICE_CODES else "Billing returned %s, an error that a rerun may fix, so AWS list prices do not stand in: rerun the check." % code
-    if failure.get("unread") or "missing" in failure:
-        return False, None
-    return (True, None) if failure.get("kind") == "missing_evidence" else (False, "Billing returned data the method cannot use, so AWS list prices do not stand in: check the saved response and rerun.")
-
 def display_id(row):
     """The Resource cell of the report tables."""
     return row["id"]
@@ -251,10 +238,8 @@ def report_table(assessment):
         lines.append("Run classification: %s; configuration overrides: %s." % (metadata.get("run_classification"), json.dumps(metadata.get("configuration_overrides"))))
     if recommended:
         if totals.get("basis"):
-            period = next((row["costs"]["source_period"] for row in recommended if row["costs"].get("source_period")), {"start": "?", "end": "?"})
-            caption = {"public_price": "Priced at AWS list price (AWS public prices)", "caller_supplied": "Supplied prices", "resource_billed": "Priced at your billed rate (billed costs)",
-                       "account_effective_rate": "Priced at your billed rate (account and region effective billing rate for %s to %s, end exclusive)" % (period["start"][:10], period["end"][:10])}
-            notes = "".join("; " + note for note in assessment.get("details", {}).get("price_notes") or [])  # what the label alone does not say: a fallback, a default rate
+            caption = {"public_price": "Priced at AWS list price (AWS public prices)", "caller_supplied": "Supplied prices"}
+            notes = "".join("; " + note for note in assessment.get("details", {}).get("price_notes") or [])  # what the label alone does not say, such as a default rate
             lines += ["", caption[totals["basis"]] + notes + "; estimate for the proposed configuration. Currency: %s." % totals["currency"]]
         lines += ["", "| Resource | Region | Proposed change | Current per year | After per year | Savings per year |", "| --- | --- | --- | ---: | ---: | ---: |"]
         lines += ["| %s | %s | %s | %s | %s | %s |" % (display_id(row), row["resource"]["region"], describe_change(row), amount(row["costs"].get("current_annual")),
@@ -284,7 +269,7 @@ def report_table(assessment):
     lines += report_notes(assessment) + [""] + ["- " + text for text in assessment.get("qualifications", [])]
     lines += ["- Run-level %s: %s" % (issue["kind"].replace("_", " "), issue["message"]) for issue in assessment["issues"]
               if issue.get("resource_id") is None and issue["kind"] != "qualification"]
-    lines += report_bullets(assessment) + ["", REPORT_FOOTER, "", "Want to explore more savings with a free [CloudFix](https://cloudfix.com/) account? (It requires a small install: an AWS CloudFormation stack with read-only roles, about 5 minutes.)"]
+    lines += report_bullets(assessment) + ["", REPORT_FOOTER, "", "Want to explore more savings with a free [CloudFix](https://cloudfix.com/) account? (It requires a small install, about 5 minutes: an AWS CloudFormation stack that creates the IAM roles CloudFix uses to read your account and to make changes in it, such as tagging resources and running fixes.)"]
     return "\n".join(lines) + "\n"
 
 def row_reason(row, assessment):
@@ -341,7 +326,7 @@ def main(argv=None):
     for flag, options in (("--account", {"help": "expected 12-digit workload account; the run stops on a mismatch"}),
                           ("--region", {"help": "AWS region of the reads"}),
                           ("--profile", {"help": "AWS CLI profile for the workload reads (default: the credential chain)"}),
-                          (MODE_FLAG, {"choices": PRICING_MODES, "help": "the price basis the user asked for; see SKILL.md"}),
+                          (MODE_FLAG, {"choices": PRICING_MODES, "default": "public_prices", "help": "the price basis the user asked for; see SKILL.md"}),
                           ("--costs", {"help": "supplied-cost JSON file for the supplied mode"}),
                           ("--as-of", {"help": "assessment time of a live run (ISO 8601), for example to repeat a recorded run; default: now. A replay takes the saved time"}),
                           ("--replay", {"metavar": "EVIDENCE_DIR", "help": "run on saved evidence, no AWS call"}),
@@ -352,7 +337,7 @@ def main(argv=None):
         args = parser.parse_args(argv)
     except SystemExit as stop:  # argparse exits 2 on a usage error, which is this script's code for a partial run
         return 1 if stop.code else 0
-    missing = [] if args.replay else [name for name in ("account", "region", MODE_FLAG[2:].replace("-", "_")) if getattr(args, name) is None]
+    missing = [] if args.replay else [name for name in ("account", "region") if getattr(args, name) is None]
     if (os.path.exists(args.out) and (not os.path.isdir(args.out) or os.listdir(args.out))) or missing:
         sys.stderr.write("--out must be a new or empty directory: %s\n" % args.out if not missing else
                          "A live run needs --%s\n" % ", --".join(name.replace("_", "-") for name in missing))
@@ -399,8 +384,7 @@ CHECK_NAMES = ("ResourceExists", "ResourceFixed", "VolumeExpectedType", "VolumeA
 DEFAULT_CONFIGURATION, BATCH = {"volumeAgeThreshold": 7, "minimalSavings": 0}, 200
 ELASTIC_SUPPORT_DATE, EMR_TAG = "2016-12-03T23:40:00.000Z", "aws:elasticmapreduce:instance-group-role"
 FALLBACK_PRICES = {"gp2_storage": 0.10, "gp3_storage": 0.08, "gp3_iops": 0.005, "gp3_throughput": 0.06}
-BASIS_BY_MODE = {"public_prices": "public_price", "billing": "account_effective_rate", "supplied": "caller_supplied"}
-GB_MONTH_UNITS, USAGE_TYPE = ("gb-mo", "gb-month", "gb-months"), re.compile(r"(?:^|-)EBS:VolumeUsage\.gp2$")
+BASIS_BY_MODE = {"public_prices": "public_price", "supplied": "caller_supplied"}
 # The native request filters on the Pricing API location name as well as regionCode.
 PRICING_LOCATIONS = {"us-east-2": "US East (Ohio)", "us-east-1": "US East (N. Virginia)", "us-west-1": "US West (N. California)",
                      "us-west-2": "US West (Oregon)", "af-south-1": "Africa (Cape Town)", "ap-east-1": "Asia Pacific (Hong Kong)",
@@ -419,8 +403,6 @@ PRICE_QUERIES = {  # name: (TERM_MATCH fields, unit, add regionCode); every quer
     "gp3_iops": ({"volumeApiName": "gp3", "group": "EBS IOPS"}, "IOPS-Mo", False), "gp3_throughput": ({"volumeApiName": "gp3", "group": "EBS Throughput"}, "GiBps-mo", False)}
 
 def add_skill_arguments(parser):
-    parser.add_argument("--billing-profile", help="AWS CLI profile for Cost Explorer (default: --profile)")
-    parser.add_argument("--allow-public-fallback", action="store_true", help="billed costs if possible, otherwise public prices")
     parser.add_argument("--volume-id", action="append", help="assess this volume (repeatable); default: every gp2 volume in the region")
     parser.add_argument("--volume-age-threshold", type=int, help="days; default 7")
     parser.add_argument("--minimal-savings", type=float, help="annual currency units; default 0")
@@ -643,109 +625,6 @@ def evaluate_checks(volume_id, volumes, instances, instances_missing, as_of, con
     checks.append(("ElasticVolumeEnabled", elastic, value, "Elastic Volumes are not supported for this volume."))
     return checks, "approved" if all(check[1] for check in checks) else "rejected"
 
-def billed_months(create_time, window):
-    """The months of the billing window in which the volume was billed: each day's part at or after CreateTime, over the days in that day's month."""
-    day, end, created, months = parse_time(window["start"]), parse_time(window["end"]), parse_time(create_time), 0.0
-    while day < end:
-        first, following = day.date().replace(day=1), day + datetime.timedelta(days=1)
-        billed_part = min(max((following - max(created, day)).total_seconds() / 86400, 0), 1)
-        months += billed_part / ((first + datetime.timedelta(days=31)).replace(day=1) - first).days
-        day = following
-    return months
-
-def collect_billing(evidence, account, region, profile):
-    """Cost Explorer effective gp2 rate per references/billing.md. Returns (result, failure)."""
-    midnight = datetime.datetime.now(datetime.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    for record in evidence.files.get("billing") or [] if evidence.replay else []:
-        if not isinstance(record, dict) or not isinstance(record.get("input"), dict):
-            raise InputError("evidence/billing.json must be a list of read records, each with an input object")
-        if record["input"].get("TimePeriod"):  # replay keeps the saved window
-            try:
-                midnight = parse_time(record["input"]["TimePeriod"]["End"] + "T00:00:00Z") + datetime.timedelta(days=1)
-            except (KeyError, TypeError, ValueError):
-                raise InputError("evidence/billing.json: a saved TimePeriod has no End date")
-            break
-    start, end = (midnight - datetime.timedelta(days=32)).date().isoformat(), (midnight - datetime.timedelta(days=1)).date().isoformat()
-    common = [{"Dimensions": {"Key": key, "Values": [value]}} for key, value in (
-        ("LINKED_ACCOUNT", account), ("REGION", region), ("SERVICE", "EC2 - Other"), ("RECORD_TYPE", "Usage"))]
-    identity, position = evidence.read("billing", "sts", "GetCallerIdentity", {}, "us-east-1", profile)
-    if identity is None:
-        return None, {"kind": "missing_evidence", "unread": True, "message": "The billing identity read was not supplied.", "request": position}
-    if "error" in identity:
-        return None, {"kind": "read_error", "message": "Billing identity could not be verified.", "error": identity["error"], "ref": evidence.ref("billing", position),
-                      "request": {"kind": "aws_read", "name": "GetCallerIdentity", "service": "sts", "region": "us-east-1", "parameters": {}}}
-
-    def paged(operation, params):
-        """Every page of one Cost Explorer request: (records, failure, the request as an issue names it)."""
-        request = {"kind": "aws_read", "name": operation, "service": "ce", "region": "us-east-1", "parameters": params}
-        records, failure = evidence.pages("billing", "ce", operation, params, "us-east-1", profile, token="NextPageToken")
-        return records, failure and dict(kind="read_error" if "error" in failure else "missing_evidence", message=operation + " did not complete.",
-                                         request=request, **failure), request
-    params = {"TimePeriod": {"Start": start, "End": end}, "Dimension": "USAGE_TYPE", "Context": "COST_AND_USAGE",
-              "SearchString": "VolumeUsage.gp2", "Filter": {"And": common}}
-    records, failure, dimension_read = paged("GetDimensionValues", params)
-    if failure:
-        return None, failure
-    usage_types = {}
-    for record, _ in records:
-        values = record["output"].get("DimensionValues")
-        if not isinstance(values, list) or not all(isinstance(value, dict) and isinstance(value.get("Attributes") or {}, dict) for value in values):
-            return None, {"kind": "read_error", "message": "GetDimensionValues returned invalid data (no list of DimensionValues objects).", "request": dimension_read}
-        for value in values:
-            name, unit = value.get("Value"), (value.get("Attributes") or {}).get("unit")
-            if isinstance(name, str) and USAGE_TYPE.search(name):
-                if not isinstance(unit, str) or unit.lower() not in GB_MONTH_UNITS or usage_types.get(name, unit) != unit:
-                    return None, {"kind": "read_error", "message": "Usage type %s has an unsupported unit %r." % (name, unit), "request": dimension_read}
-                usage_types[name] = unit
-    if not usage_types:
-        return None, {"kind": "missing_evidence", "message": "Cost Explorer returned no gp2 volume usage type for this account and region in %s to %s." % (start, end),
-                      "request": dimension_read}
-    params = {"TimePeriod": {"Start": start, "End": end}, "Granularity": "DAILY", "Metrics": ["NetUnblendedCost", "UnblendedCost", "UsageQuantity"],
-              "Filter": {"And": common + [{"Dimensions": {"Key": "USAGE_TYPE", "Values": sorted(usage_types)}}]}}
-    records, failure, usage_read = paged("GetCostAndUsage", params)
-    if failure:
-        return None, failure
-    selected = unblended = usage = 0.0
-    days, estimated, net_fallbacks = set(), 0, 0
-    for record, _ in records:
-        if not isinstance(record["output"].get("ResultsByTime"), list):
-            return None, {"kind": "read_error", "message": "GetCostAndUsage returned invalid data (no ResultsByTime list).", "request": usage_read}
-        for day in record["output"]["ResultsByTime"]:
-            window, total = (day.get("TimePeriod") or {}, day.get("Total")) if isinstance(day, dict) else ({}, None)
-            try:  # exactly one day; with a unique start inside the window that also rules out an overlap
-                one_day = datetime.date.fromisoformat(window["End"]) - datetime.date.fromisoformat(window["Start"]) == datetime.timedelta(days=1)
-            except (KeyError, TypeError, ValueError):
-                one_day = False
-            if not one_day or day.get("Groups") or not isinstance(total, dict) or not isinstance(day.get("Estimated"), bool) \
-                    or window["Start"] in days or not (start <= window["Start"] < end):
-                return None, {"kind": "read_error", "message": "GetCostAndUsage returned a malformed or overlapping daily period.", "request": usage_read}
-            try:
-                net, gross, quantity = total.get("NetUnblendedCost"), total["UnblendedCost"], total["UsageQuantity"]
-                # unblended only when net is absent/null or its Amount is null; an empty or malformed net field is an error
-                net_fallback = net is None or (isinstance(net, dict) and "Amount" in net and net["Amount"] is None)
-                if gross.get("Unit") != "USD" or (not net_fallback and net.get("Unit") != "USD") \
-                        or quantity.get("Unit", "N/A").lower() not in GB_MONTH_UNITS + ("n/a",):
-                    raise ValueError("unit")
-                day_gross, day_quantity = float(gross["Amount"]), float(quantity["Amount"])
-                day_selected = day_gross if net_fallback else float(net["Amount"])
-                if not all(math.isfinite(v) for v in (day_gross, day_quantity, day_selected)) or day_quantity < 0 \
-                        or (day_quantity == 0 and (day_selected != 0 or day_gross != 0)):  # zero usage must carry zero cost
-                    raise ValueError("amount")
-            except (KeyError, TypeError, ValueError, AttributeError) as fault:
-                return None, {"kind": "read_error", "message": "GetCostAndUsage returned invalid data (%s)." % fault, "request": usage_read}
-            days.add(window["Start"])
-            estimated += day["Estimated"]
-            net_fallbacks += net_fallback
-            selected, unblended, usage = selected + day_selected, unblended + day_gross, usage + day_quantity
-    if usage > 0 and not (math.isfinite(selected) and selected >= 0 and math.isfinite(unblended)):
-        return None, {"kind": "read_error", "message": "GetCostAndUsage returned invalid data (the aggregate cost is negative or not finite).", "request": usage_read}
-    if not usage > 0:
-        return None, {"kind": "missing_evidence", "message": "Cost Explorer returned no positive gp2 usage for this account and region in %s to %s." % (start, end),
-                      "request": usage_read}
-    return {"effectiveMonthlyGp2Rate": selected / usage, "selectedCost": selected, "unblendedCost": unblended, "usageGbMonths": usage,
-            "usageTypes": usage_types, "window": {"start": start + "T00:00:00Z", "end": end + "T00:00:00Z"}, "daysReturned": len(days),
-            "daysMissing": 31 - len(days), "estimatedDays": estimated, "netCostFallbackDays": net_fallbacks, "billingAccount": identity["output"].get("Account")}, None
-
 def run(args):
     out_dir = args.out
     issues, qualifications = [], []
@@ -767,12 +646,11 @@ def run(args):
                     "configuration": configuration,
                     "configuration_overrides": {key: value for key, value in configuration.items() if value != DEFAULT_CONFIGURATION[key]},
                     "run_classification": "standard", "experiment": None}
-        request = {"pricing_mode": args.pricing_mode, "resource_ids": args.volume_id, "allow_public_fallback": args.allow_public_fallback,
-                   "profile": args.profile, "billing_profile": args.billing_profile}
+        request = {"pricing_mode": args.pricing_mode, "resource_ids": args.volume_id, "profile": args.profile}
         evidence.files["run-metadata"] = {"run_metadata": metadata, "request": request}
+        if (args.pricing_mode == "supplied") != bool(args.costs):  # a costs file is never dropped without a word
+            raise InputError("--pricing-mode supplied and --costs FILE go together: give both or neither")
         if args.pricing_mode == "supplied":
-            if not args.costs:
-                raise InputError("--pricing-mode supplied needs --costs FILE")
             try:
                 with open(args.costs, encoding="utf-8") as handle:
                     evidence.files["supplied-costs"] = json.load(handle)
@@ -786,7 +664,6 @@ def run(args):
         raise InputError("run-metadata.json: asOf must be an ISO 8601 time")
     account, region, configuration = metadata.get("accountId"), metadata.get("region"), metadata.get("configuration")
     pricing_mode, selection, profile = request.get("pricing_mode"), request.get("resource_ids"), request.get("profile")
-    billing_profile = request.get("billing_profile") or profile
     if pricing_mode not in PRICING_MODES:
         raise InputError("run-metadata.json: pricing_mode must be one of %s, not %r" % (", ".join(PRICING_MODES), pricing_mode))
     supplied_costs = evidence.files.get("supplied-costs") if pricing_mode == "supplied" else None
@@ -812,7 +689,7 @@ def run(args):
         raise InputError("run-metadata.json: configuration must be exactly volumeAgeThreshold (integer >= 0) and minimalSavings (finite number)")
     looks_up = pricing_mode != "supplied" or not (supplied_costs or {}).get("prices")  # supplied prices need no Pricing lookup
     if looks_up and region.startswith(("cn-", "us-gov-")):
-        raise InputError("%s is outside the commercial partition: the Pricing and Cost Explorer reads of this skill are fixed to us-east-1 and cannot answer for it. "
+        raise InputError("%s is outside the commercial partition: the Pricing reads of this skill are fixed to us-east-1 and cannot answer for it. "
                          "Use --pricing-mode supplied with a costs file that holds prices." % region)
     if looks_up and region not in PRICING_LOCATIONS:
         raise InputError("Unknown region for the Pricing location filter: %s" % region)
@@ -926,39 +803,13 @@ def run(args):
                 public_baseline[vid] = size * prices["gp2"]["storagePrice"] * 12
         except ArithmeticError:
             pass
-    billing = billing_failure = None
-    if pricing_mode == "billing":
-        recorded = evidence.files.get("pre-billing-snapshot")  # a replay keeps the time the snapshot was saved
-        evidence.files["pre-billing-snapshot"] = {"scope": {"accountId": account, "region": region, "resource_ids": sorted(volumes)}, "asOf": metadata["asOf"],
-                                                  "configuration": configuration, "sizes": sizes, "prices": prices, "publicAnnualCost": public_baseline, "saved_at": recorded["saved_at"] if evidence.replay and isinstance(recorded, dict) and recorded.get("saved_at") else iso_js(datetime.datetime.now(datetime.timezone.utc))}
-        if volumes:
-            billing, billing_failure = collect_billing(evidence, account, region, billing_profile)
-        if billing:
-            calculations["cost_explorer_rate"] = billing
-            qualifications += [
-                "Billed costs are a gp2 account-and-region effective rate from Cost Explorer (%s to %s, end exclusive), applied to current capacity for the days of that window on which the volume existed and annualized as the finder does (window cost / 31 * 365); not individual volume invoices or CUR equivalence." % (billing["window"]["start"][:10], billing["window"]["end"][:10]),
-                "The gp3 target cost applies the public gp3-to-gp2 price ratio to the billed current cost; negotiated gp3 rates are not known.",
-                "Cost Explorer: %d of %d days returned, %d marked Estimated, %d days priced on UnblendedCost because NetUnblendedCost was absent; visible net amounts do not prove complete payer-discount visibility." % (
-                    billing["daysReturned"], billing["daysReturned"] + billing["daysMissing"], billing["estimatedDays"], billing["netCostFallbackDays"])]
-        needs_rate = billing_failure and [vid for vid in ids if evaluate_checks(vid, volumes, instances, instances_missing, as_of, configuration)[1] == "approved"]  # a rejected volume is never priced
-        if billing_failure and needs_rate and request.get("allow_public_fallback") and not list_price_fallback(billing_failure)[0]:
-            qualifications.extend(filter(None, [list_price_fallback(billing_failure)[1]]))
-        elif billing_failure and needs_rate and request.get("allow_public_fallback"):
-            pricing_mode = assessment["scope"]["pricing_mode"] = "public_prices"
-            assessment["details"].setdefault("price_notes", []).insert(0, "billed costs were not available (see the first note)")
-            detail = billing_failure["message"] + (" %s: %s" % (billing_failure["error"]["code"], billing_failure["error"]["message"]) if billing_failure.get("error") else "")
-            qualifications.insert(0, "Billed costs were tried first and were not available: %s The whole run is priced at public prices." % detail)
-            issues.append({"kind": "qualification", "stage": "costing", "message": "Cost Explorer produced no rate: " + detail,
-                           "evidence_refs": [billing_failure["ref"]] if billing_failure.get("ref") else ["evidence/billing.json"] if "billing" in evidence.files else []})
-            billing_failure = None
     supplied_rows = {row["resourceId"]: row for row in supplied_costs.get("resources", [])} if pricing_mode == "supplied" else {}
-    if pricing_mode != "billing":
-        qualifications.append({"supplied": "Current costs were supplied by the caller (%s) and used unchanged; the gp3 target applies the public gp3-to-gp2 price ratio." % (supplied_costs or {}).get("source", "no source stated"),
-                               "public_prices": "Public prices; the current cost is a public-price illustration of the volume's size, not a billed cost."}[pricing_mode])
+    qualifications.append({"supplied": "Current costs were supplied by the caller (%s) and used unchanged; the gp3 target applies the public gp3-to-gp2 price ratio." % (supplied_costs or {}).get("source", "no source stated"),
+                           "public_prices": "Public prices; the current cost is a public-price illustration of the volume's size, not a billed cost."}[pricing_mode])
     basis = BASIS_BY_MODE[pricing_mode]
-    shared_costs = dict({"basis": basis, "estimation_method": "configuration_projection", "currency": "USD"}, **({"source_period": billing["window"]} if billing else {}))
+    shared_costs = {"basis": basis, "estimation_method": "configuration_projection", "currency": "USD"}
     # one row per volume
-    findings, waiting_on_billing = [], 0
+    findings = []
     for volume_id in ids:
         checks, state = evaluate_checks(volume_id, volumes, instances, instances_missing, as_of, configuration)
         if volume_id not in volumes and not inventory_complete:  # the missing page may hold it: absence is not decided
@@ -967,26 +818,13 @@ def run(args):
             checks = [(name, value, detail, "The volume read returned this volume without VolumeType or State; the finder treats it as not found.") for name, value, detail, _ in checks]
         size, public_annual = sizes.get(volume_id), public_baseline.get(volume_id)
         size = size if volume_id in public_baseline else None  # only a Size with a public baseline is usable
-        supplied_row, cost_issue, months = supplied_rows.get(volume_id), None, None
+        supplied_row, cost_issue = supplied_rows.get(volume_id), None
         if supplied_row:
             annual_cost, public_annual = supplied_row["annualCost"], supplied_row["publicAnnualCost"]
         elif pricing_mode == "supplied" and volume_id in volumes:
             annual_cost, cost_issue = None, {"kind": "missing_evidence", "stage": "costing", "resource_id": volume_id,
                                              "message": "No supplied cost record for this volume.",
                                              "request": {"kind": "input", "name": "annualCost and publicAnnualCost for " + volume_id}}
-        elif pricing_mode == "billing":
-            annual_cost = None
-            if billing and public_annual is not None and volumes[volume_id][0].get("CreateTime") is not None:  # no CreateTime: no billed days, and the age check rejects it
-                # The finder's own annualization of the volume's billed window: ROUND(window cost / 31 * 365, 2), for both costs.
-                months = billed_months(volumes[volume_id][0]["CreateTime"], billing["window"])
-                if months:
-                    annual_cost = float(to_fixed(size * billing["effectiveMonthlyGp2Rate"] * months / 31 * 365, 2))
-                    public_annual = float(to_fixed(public_annual / 12 * months / 31 * 365, 2))
-                else:  # created at or after the window end: no billed day, so no billed cost, never 0.00 (the finder has no row)
-                    public_annual, cost_issue = None, {
-                        "kind": "missing_evidence", "stage": "costing", "resource_id": volume_id,
-                        "message": "The volume has no billed day in the Cost Explorer window %s to %s (end exclusive), so no billed cost can be stated." % (billing["window"]["start"][:10], billing["window"]["end"][:10]),
-                        "request": {"kind": "input", "name": "a billed cost for %s: rerun after its first billed day, or use public prices" % volume_id}}
         else:
             annual_cost = public_annual if pricing_mode == "public_prices" else None
         report_data, expressions, settings, savings_calculated, not_finite = {}, {}, None, False, False
@@ -1032,9 +870,6 @@ def run(args):
         elif not_finite:
             decision = "error"
             issues.append({"kind": "calculation_error", "stage": "costing", "resource_id": volume_id, "message": "annual-savings-not-finite"})
-        elif billing_failure and state == "approved":
-            decision = "error" if billing_failure["kind"] == "read_error" else "needs_evidence"
-            waiting_on_billing += 1
         elif state == "needs_instance" or not inventory_complete or cost_issue or (state == "approved" and not size):
             decision = "needs_evidence"
             if cost_issue:
@@ -1064,19 +899,11 @@ def run(args):
             if attachment and attachment.get("InstanceId") in instances:
                 refs.append(evidence.ref("describe-instances", instances[attachment["InstanceId"]][1],
                                          "/output/Reservations/%d/Instances/%d" % instances[attachment["InstanceId"]][2:]))
-        calculations[volume_id] = {"size": size, "publicAnnualCost": {"expression": "ROUND(Size * gp2.storagePrice * billedMonths / 31 * 365, 2)" if months is not None else "Size * gp2.storagePrice * 12", "result": public_annual},
-                                   "annualCost": annual_cost, **({"billedMonths": months, "annualCostExpression": "ROUND(Size * effectiveMonthlyGp2Rate * billedMonths / 31 * 365, 2)"} if months is not None else {}), "prices": prices, "price_provenance": price_provenance, "sizing": settings, **expressions}
+        calculations[volume_id] = {"size": size, "publicAnnualCost": {"expression": "Size * gp2.storagePrice * 12", "result": public_annual},
+                                   "annualCost": annual_cost, "prices": prices, "price_provenance": price_provenance, "sizing": settings, **expressions}
         finding["evidence_refs"], finding["details"] = refs + ["evidence/calculations.json#/" + volume_id], {"savings_calculated": savings_calculated, "finderReportData": report_data}
         findings.append(finding)
     evidence.files["calculations"] = calculations
-    if billing_failure:
-        issue = {"kind": billing_failure["kind"], "stage": "costing", "message": "Billing unavailable: " + billing_failure["message"]}
-        if billing_failure.get("error"):
-            issue["message"] += " %s: %s" % (billing_failure["error"]["code"], billing_failure["error"]["message"])
-        issue.update(({"evidence_refs": [billing_failure["ref"]]} if billing_failure.get("ref") else {}), request=billing_failure["request"])  # every collect_billing failure names its read
-        issues.append(issue)
-        qualifications.append("No billed savings were calculated; %d volumes wait on Cost Explorer. Public baselines stay in the evidence." % waiting_on_billing)
-
     recommended = [f for f in findings if f["decision"] == "recommended"]
     unassessed = [f["id"] for f in findings if f["decision"] in ("needs_evidence", "error")]
     totals = {"decision_counts": {d: sum(f["decision"] == d for f in findings) for d in ("recommended", "not_recommended", "needs_evidence", "error")},
@@ -1092,7 +919,7 @@ def run(args):
         qualifications.append(BURST_QUALIFICATION % (kept_burst, "" if kept_burst == 1 else "s"))
     qualifications += [
         "CloudFix recommendation history was not queried; the finder's RecommendationFinalized row rests on an empty local-adapter assumption.",
-        "Unchecked pipeline context: finalized recommendation history, tenant settings/discovery threshold, CUR discovery parity, pipeline persistence/monitoring and change-request revalidation.",
+        "Unchecked pipeline context: finalized recommendation history, tenant settings/discovery threshold, pipeline persistence/monitoring and change-request revalidation.",
         "Volumes were discovered with a gp2 volume inventory, not CloudFix's billing-data discovery; its cost threshold, region set and tag exclusions were not checked."
         if selection is None else "Only the selected volumes were assessed; this is not an account-wide inventory and CloudFix's discovery conditions were not checked.",
         "The finder does not test workload performance or utilization; workload safety has not been demonstrated.",

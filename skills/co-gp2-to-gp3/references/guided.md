@@ -11,14 +11,13 @@ Use the customer's existing read tools and calculator. Keep credentials and comp
 - Use a calculator or an existing local execution tool for every formula, comparison and aggregate; retain inputs, expressions and unrounded outputs. Do not do cost arithmetic in model prose or replace the specified rules with remembered AWS advice. If the needed calculation cannot be executed, report that limitation instead of inventing numbers.
 - Describe the result as a **skill assessment**, never as native finder JSON or an independently verified saving.
 
-Read this whole file before collecting data. Its stages define rules; they do not authorize collecting billing first and validating its prerequisites later. Each stage names the reference that holds its exact rules: read that file in full when the stage says so, before acting, and follow it exactly. Do not replace a formula or add a finder validation from general AWS knowledge. Scope, evidence and reporting instructions govern the harness workflow; they are not extra finder validations.
+Read this whole file before collecting data. Its stages define rules; they do not authorize collecting evidence first and validating its prerequisites later. Each stage names the reference that holds its exact rules: read that file in full when the stage says so, before acting, and follow it exactly. Do not replace a formula or add a finder validation from general AWS knowledge. Scope, evidence and reporting instructions govern the harness workflow; they are not extra finder validations.
 
 When to read each reference:
 
 - `references/scope-and-access.md`: stage 1, always.
 - `references/pricing.md`: stage 1, before the Pricing lookups; used again in stage 4.
 - `references/collection.md`: stage 2, before the first EC2 read.
-- `references/billing.md`: only in `billing` mode, in stage 2 before any Cost Explorer call.
 - `references/checks.md`: stage 3, before evaluating any volume.
 - `references/savings.md`: stage 4, before calculating any saving.
 - `references/assessment-guide.md`: stage 1, always. It fixes the shape of the result.
@@ -34,14 +33,13 @@ Read `references/scope-and-access.md`, `references/pricing.md` and `references/a
 
 Establish account, regions, resource selection and pricing mode. State the defaults, the required reads and the known API charges in one message, then start at once: no question and no wait for a yes. Ask only when you cannot tell which AWS account or profile to use. Verify identity and relevant access. Report missing permissions without broadening them.
 
-- **Pricing mode.** `public_prices` (public list prices), `supplied` (costs supplied by the user) or `billing` (Cost Explorer estimate). If unspecified, use `billing`; do not ask. The finder's two savings checks are part of every decision, so there is no `technical_only` mode.
+- **Pricing mode.** `public_prices` (AWS list prices) is the default; `supplied` (costs supplied by the user) only when the user asks. Do not ask about prices. The finder's two savings checks are part of every decision, so there is no `technical_only` mode.
 - **Access order, which must not be reordered.**
   1. Verify identity and the expected workload account;
   2. perform the four Pricing lookups and select and validate their dimensions, units, rates and fallbacks;
   3. make the scoped dry-run check immediately before each needed EC2 read where the tool exposes it;
   4. read the volume inventory and the needed instances;
-  5. after a nonempty inventory, check every size and calculate every public baseline;
-  6. and, in `billing` mode only, save the pre-billing snapshot before either Cost Explorer call.
+  5. and, after a nonempty inventory, check every size and calculate every public baseline.
 
 ## 2. Collect evidence
 
@@ -51,11 +49,9 @@ Use its exact request shapes for the selected volumes and for the instances in t
 
 Save the evidence as JSON files in an `evidence/` folder beside `assessment.json`, and never edit a saved response:
 
-- One file per operation: `identity.json`, `pricing.json`, `describe-volumes.json`, `describe-instances.json` and, in `billing` mode, `pre-billing-snapshot.json` and `billing.json`. Supplied input is saved unchanged as `supplied-costs.json`. `run-metadata.json` holds `{run_metadata: {accountId, region, asOf, configuration, configuration_overrides, run_classification, experiment}, request: {pricing_mode, resource_ids, allow_public_fallback, profile, billing_profile}}`; a replay needs it.
+- One file per operation: `identity.json`, `pricing.json`, `describe-volumes.json` and `describe-instances.json`. Supplied input is saved unchanged as `supplied-costs.json`. `run-metadata.json` holds `{run_metadata: {accountId, region, asOf, configuration, configuration_overrides, run_classification, experiment}, request: {pricing_mode, resource_ids, profile}}`; a replay needs it.
 - Each file is an array of read records in the order made, one per page, batch, retry or failure: `{service, operation, region, profile, input, observed_at, output}` with the complete original input and output and the real observation time. A failed read keeps `{error: {code, message, aws_request: {action, profile, region, input}}}` and its diagnostics instead of an output. The expected `DryRunOperation` response is an authorized access check, not a failed read.
 - `calculations.json` holds, per volume ID, the inputs, expressions and unrounded outputs of every formula, with the resolved prices and their selected dimensions and fallbacks.
-
-In `billing` mode only: after the pre-billing snapshot is saved, read `references/billing.md` and make the two Cost Explorer calls exactly as it specifies. Complete recorded Cost Explorer responses are processed without new calls. When recorded evidence is replayed, the snapshot is recomputed from the saved identity, pricing and volume reads and written to the output folder; a supplied evidence folder without `pre-billing-snapshot.json` is not a gap.
 
 ## 3. Analyze
 
@@ -69,11 +65,11 @@ Decide each volume by the ordered rules under Decisions in the guide.
 
 ## 4. Calculate costs
 
-Read `references/savings.md` now. It builds on `references/pricing.md` from stage 1 and, in `billing` mode, on the rate from `references/billing.md`.
+Read `references/savings.md` now. It builds on `references/pricing.md` from stage 1.
 
 Calculate the public gp2 and gp3 annual prices from the resolved prices, take the current annual cost from the requested pricing mode, and apply the finder's savings formula and report fields exactly as written. Then complete the savings-dependent checks `MinimalSavings` and `MaximumSavings` on the unrounded values. Use a calculator or script for arithmetic and keep unrounded results. Label the actual price basis and every fallback or input substitution. Unknown amounts stay unknown.
 
-Do not ask about prices. When a `billing` run gets no usable Cost Explorer rate, follow the guide's fallback rule: price the whole run at AWS list prices and say why. List prices stand in only when billing is denied (an access-denied error) or answers without a usable rate. After an error that a rerun may fix (a throttle, a timeout, an expired session, unusable output) the run stays `billing`: the affected rows stay unpriced, and the report says so and asks for a rerun. Label every amount "your billed rate" or "AWS list price". A non-finite result or missing settings for an otherwise approved volume is an assessment error, not an estimate.
+Do not ask about prices. Label every amount "AWS list price" ("supplied prices" for supplied costs). A non-finite result or missing settings for an otherwise approved volume is an assessment error, not an estimate.
 
 ## 5. Verify
 
@@ -81,10 +77,10 @@ Write the draft `assessment.json` before this stage. The self-check reads that d
 
 Do one self-check on the saved files, not from memory, using the same calculator or script tools. It tests compliance with these rules; it is not a new optimization algorithm or an extra finder validation.
 
-- **Coverage.** Every selected or discovered volume has exactly one row or is listed as unassessed; counts match the inventory pages; for live collection, identity, scope, the four resolved prices and their provenance, each ID, size and public baseline agree with the raw responses; the required read order was followed and, in `billing` mode, the pre-billing snapshot was saved before Cost Explorer.
+- **Coverage.** Every selected or discovered volume has exactly one row or is listed as unassessed; counts match the inventory pages; for live collection, identity, scope, the four resolved prices and their provenance, each ID, size and public baseline agree with the raw responses; the required read order was followed.
 - **Arithmetic.** Recompute every sizing and cost expression, each check's comparison and the check order and control flow from the saved evidence. Require finite `annualSavings` and every calculated numeric report field, plus complete settings, for a recommended volume.
 - **Totals.** Recompute the decision counts and the unrounded totals from the rows.
-- **Evidence.** Open every evidence reference and confirm it resolves to the complete saved record, including all pages, failures, qualifications and, in `billing` mode, the billing source, period and full billing evidence.
+- **Evidence.** Open every evidence reference and confirm it resolves to the complete saved record, including all pages, failures and qualifications.
 - **Schema.** Validate `assessment.json` against `references/assessment-v1.schema.json` if a validator is already available; otherwise check the required fields by hand and say so. Never install one. The top level holds at least `schema_version`, `findings`, `issues`, `execution_status` and the objects `skill`, `run`, `scope`, `coverage`, `totals` and `verification`. A short script that checks the draft's required fields, fixed values and date-times against the guide counts as that check; say that it was not a full schema validation.
 
 Record the result in `verification` with `method` `self_check` and a `summary` of what was and was not checked.

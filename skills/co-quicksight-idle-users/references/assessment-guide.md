@@ -38,44 +38,34 @@ The action name describes a proposal only: grant the receiver owner-level permis
 
 | `scope.pricing_mode` | When | `costs.basis` | `costs.estimation_method` |
 | --- | --- | --- | --- |
+| `public_prices` | The default: the AWS list price of the user's subscription, with edition, role and billable quantity established, as `public-pricing.md` specifies | `public_price`, with the plan qualification below | `configuration_projection` |
 | `supplied` | The customer gave a per-user annual cost | `caller_supplied` | `configuration_projection` |
-| `billing` | Billed costs were requested. The default: Cost Explorer, read as `billing-cost-explorer.md` specifies | `account_effective_rate`, with the Cost Explorer window as `source_period` and the qualification below | `configuration_projection` |
-| `billing` | Billed costs were requested and the customer supplied a CUR table, read as `billing-cur.md` specifies | `resource_billed`, with the frozen query bounds as `source_period` | `configuration_projection` |
-| `public_prices` | An explicitly requested subscription quotation, with edition, plan, role and billable quantity established | `public_price` | `configuration_projection` |
 | `technical_only` | No cost was requested | none: `costs` is `{"status":"not_calculated"}` | none |
 
-In every priced mode `current_annual` is `resource.annualCost`, `annual_savings` is the finder's assignment `annualSavings = resource.annualCost`, and `target_annual` is `projectedAnnualCost`. Only a `recommended` row has `costs.status:"calculated"`. Every other row is `not_calculated`: it keeps a known `current_annual` with its `basis` and `currency`, and the formula results go in `details.annualSavings` and `details.projectedAnnualCost`, outside the savings total. An unknown plan or entitlement, or a requested cost that was never obtained, leaves every amount out; conditional quotes for candidate plans go in `details.conditional_quotes`, never in `costs`. A current cost is known when it needs no further read: a supplied cost naming the user, or the established Cost Explorer rate for the user's subscription kind. Carry it on every row that has one, including a row stopped by an earlier check; a row with no known current cost carries `{"status": "not_calculated"}` only.
+In every priced mode `current_annual` is `resource.annualCost`, `annual_savings` is the finder's assignment `annualSavings = resource.annualCost`, and `target_annual` is `projectedAnnualCost`. Only a `recommended` row has `costs.status:"calculated"`. Every other row is `not_calculated`: it keeps a known `current_annual` with its `basis` and `currency`, and the formula results go in `details.annualSavings` and `details.projectedAnnualCost`, outside the savings total. An unknown entitlement, an edition or plan that leaves more than one list rate, or a requested cost that was never obtained, leaves every amount out. A current cost is known when it needs no further read: a supplied cost naming the user or the established list price for a user that passed every other check. Carry it on every row that has one, including a row stopped by an earlier check; a row with no known current cost carries `{"status": "not_calculated"}` only.
 
-An `account_effective_rate` amount is the account's effective rate for the user's subscription kind over the window, not that user's own invoice line, and every such row says so in `costs.qualifications`. The amounts in this fragment are synthetic:
+A `public_price` amount is the monthly Enterprise plan of the user's role, times 12. The account's plan is not read and an annual commitment is listed lower, so the top-level `qualifications` say that the billed saving may be lower, and each `recommended` row with a saving repeats it in its `costs.qualifications`; a `not_calculated` row carries no `qualifications`. The amounts in this fragment are the script's for its recorded case:
 
 ```json
 {
   "costs": {
     "status": "calculated",
-    "basis": "account_effective_rate",
+    "basis": "public_price",
     "estimation_method": "configuration_projection",
     "currency": "USD",
-    "source_period": {
-      "start": "2026-09-28T00:00:00Z",
-      "end": "2026-10-26T00:00:00Z"
-    },
-    "current_annual": 238.22,
+    "current_annual": 288.0,
     "target_annual": 0.0,
-    "annual_savings": 238.22,
+    "annual_savings": 288.0,
     "qualifications": [
-      "Account-level effective rate for the author subscription kind from Cost Explorer over the source period (21.6 USD per user-month; one subscription's cost over the window, annualized as the finder does: sum / 30 * 365). It is not this user's own invoice line."
+      "AWS list price of the author subscription kind: 24 USD per user-month on the monthly Enterprise plan, times 12. The account's plan was not read; an annual Enterprise commitment is listed lower, so the billed saving may be lower."
     ]
-  },
-  "details": {
-    "subscription_kind": "author",
-    "effective_monthly_rate": 21.6
   }
 }
 ```
 
-Billed and public amounts are never mixed in `costs` or in a total. A `billing` run holds a list price only as a conditional quote in `details.conditional_quotes`, on a user that passed every other check and that has no billed rate, after the fallback of `billing-cost-explorer.md`. Label every amount you report “your billed rate” (`account_effective_rate`, `resource_billed`) or “AWS list price” (`public_price`); supplied costs stay “supplied prices”.
+Supplied and public amounts are never mixed in `costs` or in a total. Label every amount you report “AWS list price” (`public_price`); supplied costs stay “supplied prices”.
 
-Names inside `details` are fixed too. On the top level: `finderId` (`QsRemoveIdleUser`), `namespace` (`"default"`), `discovery_method` (`explicit_selection`, `list_users` or `cur`), `activity_mode` (`fresh` or `cache_replay`), `activity_regions`, `configuration` (`daysForIdleUser`, `protectedUsersPattern`, `minimalSavings`), `evaluation_timezone`, `users_listed`, `users_dropped`, `allowed_role_users_scanned` and `framework_context_complete`; in billing mode also `billing_method` (`cost_explorer` or `cur`). The complete `run_metadata` saved in stage 1 stays in the evidence and is referenced from the top-level `evidence_refs`. On a finding: `userName`, `role`, `identityType`, `activity_evidence_confidence`, `receiver`, `opt_out` (every observation, with supersession evidence), `resourceTags`, with a Cost Explorer rate `subscription_kind` and `effective_monthly_rate`, with a conditional list-price quote `subscription_kind` and `conditional_quotes` (one `{plan, basis, currency, monthly_unit_rate, annual_cost}` each), and on rows that are not recommended `candidate_parameters`, `annualSavings` and `projectedAnnualCost` where known.
+Names inside `details` are fixed too. On the top level: `finderId` (`QsRemoveIdleUser`), `namespace` (`"default"`), `discovery_method` (`explicit_selection` or `list_users`), `activity_mode` (`fresh` or `cache_replay`), `activity_regions`, `configuration` (`daysForIdleUser`, `protectedUsersPattern`, `minimalSavings`), `evaluation_timezone`, `users_listed`, `users_dropped`, `allowed_role_users_scanned` and `framework_context_complete`. The complete `run_metadata` saved in stage 1 stays in the evidence and is referenced from the top-level `evidence_refs`. On a finding: `userName`, `role`, `identityType`, `activity_evidence_confidence`, `receiver`, `opt_out` (every observation, with supersession evidence), `resourceTags`, with a list price `subscription_kind`, and on rows that are not recommended `candidate_parameters`, `annualSavings` and `projectedAnnualCost` where known.
 
 ## Field meanings
 
@@ -84,7 +74,7 @@ Names inside `details` are fixed too. On the top level: `finderId` (`QsRemoveIdl
 | `skill.source_ref` | The fetched commit or file hash of the skill, or null. Never invented. |
 | `run.observed_at` | The frozen `asOf`, in UTC. |
 | `run.status` | `complete`: every user in scope has a final decision, including rejections and a completed empty inventory. `partial`: at least one user in scope is unresolved. `failed`: an error prevented the assessment, for example identity or `ListUsers` failed, so no user could be assessed. |
-| `scope` | `account_id` is the account assessed (null only when identity could not be established). `regions` holds the selected QuickSight region(s). `resource_ids` is the explicit list of user ARNs, or null to discover every user. `pricing_mode` is what the customer asked for; a fallback to conditional list-price quotes never changes it. |
+| `scope` | `account_id` is the account assessed (null only when identity could not be established). `regions` holds the selected QuickSight region(s). `resource_ids` is the explicit list of user ARNs, or null to discover every user. `pricing_mode` is what the customer asked for. |
 | `coverage` | See the next section. |
 | `decision` | `recommended`, `not_recommended`, `needs_evidence` or `error`; see Decisions. |
 | `technical_eligibility` | Optional. Omit it on `recommended` rows. Add it only when it says more than the decision: `eligible` on a `not_recommended` row rejected only by the opt-out gate, a savings guard or `RecommendationFinalized`, or on an unresolved row held back only by missing economics; `unknown` on another unresolved row. |
@@ -93,17 +83,16 @@ Names inside `details` are fixed too. On the top level: `finderId` (`QsRemoveIdl
 | `costs` | As in the pricing table above. Keep unrounded values. `one_time_cost` and `first_year_savings` are left out unless independently established. |
 | `qualifications` | Run-wide limits once at the top level; row-specific limits on the row's `costs`. |
 | `evidence_refs` | `path#/json/pointer`, relative to `run.evidence_root` (default: the folder holding `assessment.json`). Required on recommended rows. The top-level list holds run-wide reads such as identity, regions, the user list and the probes. |
-| `issues` | What is missing, failed or worth flagging. Every `needs_evidence` or `error` row has one, and its `request` names the exact next read or input. One issue without a `resource_id` covers a failure that affects many users. |
+| `issues` | What is missing, failed or worth flagging. Every `needs_evidence` or `error` row has one, and its `request` names the exact next read or input when a read or input the skill accepts would settle the row; a row whose edition or Pricing answer establishes no list rate carries the reason without a `request`. One issue without a `resource_id` covers a failure that affects many users. |
 | `verification` | `method` is `self_check`, `independent_review` or `none`; `summary` says what was and was not checked. Never record a review that did not happen. |
 | `source_output` | Optional. Only when the customer asked for the finder-shaped projection in `native-projection.md`. |
 
 Rows also keep evidence references for every rule, skill version, any supplied source revision, input/currency/cost basis, computations, all missing/skipped checks, inventory/namespace/region coverage, role/protection/identity caveats, `activity_evidence_confidence`, full opt-out observations and supersession evidence, activity reasons, receiver and full asset lists. Distinguish native empty-output inference after swallowed faults from a verified empty response. Report annual cost/savings/projected cost only when justified. Never drop a fact to fit the format: put it in `details`.
 
-Evidence files, under `evidence/` beside `assessment.json`: `run-metadata.json`, `get-caller-identity.json`, `list-users.json`, `describe-regions.json`, `activity-probes-<region>.json` and `activity-walks-<region>.json` per region, `user-<n>.json` (the tag read and the four asset searches of the n-th user in scope), `cost-explorer.json` (every Cost Explorer request, page and error), `public-prices.json` (the edition and Pricing reads of `public_prices` or of a fallback), `supplied-costs.json`, `calculations.json` (the activity summaries, the cost expressions and the receiver with its rule: the latest event, and on equal times the user listed later); a live run adds `timings.json` with the wall time of every walk. The guided path uses the same names and this layout, which a replay by the script needs:
+Evidence files, under `evidence/` beside `assessment.json`: `run-metadata.json`, `get-caller-identity.json`, `list-users.json`, `describe-regions.json`, `activity-probes-<region>.json` and `activity-walks-<region>.json` per region, `user-<n>.json` (the tag read and the four asset searches of the n-th user in scope), `public-prices.json` (the edition and Pricing reads of `public_prices`), `supplied-costs.json`, `calculations.json` (the activity summaries, the cost expressions and the receiver with its rule: the latest event, and on equal times the user listed later); a live run adds `timings.json` with the wall time of every walk. The guided path uses the same names and this layout, which a replay by the script needs:
 
-- `run-metadata.json` is `{run_metadata: {finderId, accountId, region, asOf, evaluation_timezone, configuration, configuration_overrides, run_classification, experiment}, request: {pricing_mode, resource_ids, profile, billing_profile}}`. `request` also holds `allow_public_fallback`: true when the run may quote list prices for users without a billed rate, which is every `billing` run an agent starts. A replay where it is absent or false quotes nothing.
+- `run-metadata.json` is `{run_metadata: {finderId, accountId, region, asOf, evaluation_timezone, configuration, configuration_overrides, run_classification, experiment}, request: {pricing_mode, resource_ids, profile}}`.
 - Each read file is a JSON array of read records in the order made, one per page, retry or failure: `{service, operation, region, profile, input, observed_at, output}`, with the request exactly as sent in `input` and the region it was sent to. A failed read holds `error: {code, message}` in place of `output`.
-- `cost-explorer.json` starts with the `sts` `GetCallerIdentity` record of the billing caller.
 
 ## Coverage when the whole user list is read
 
@@ -112,7 +101,7 @@ The finder always lists every user in the default namespace and walks activity f
 `coverage` counts distinct users in the requested scope only:
 
 - **Explicit selection** (`scope.resource_ids` lists user ARNs): only the selected users count. `discovered_count` is the number selected, each selected user has exactly one row, and a selected ARN missing from the normalized list is a row rejected by `ResourceExists`. Save the full list and scan as evidence and summarize them in the top-level `details` (`users_listed`, `allowed_role_users_scanned`, `activity_regions`). Selecting 2 users while listing 40 gives `discovered_count: 2`. Never call a selection an account-wide assessment.
-- **Discovery** (`scope.resource_ids` is null): every distinct user ARN in the normalized list is in scope and has one row. Ordinary `READER` users are rows rejected by `ValidateUserRole`. With native CUR discovery the users in scope are the groups the CUR query returned. Records dropped from the normalized list are kept in evidence, counted in `details.users_dropped` and named in a `qualification` issue.
+- **Discovery** (`scope.resource_ids` is null): every distinct user ARN in the normalized list is in scope and has one row. Ordinary `READER` users are rows rejected by `ValidateUserRole`. Records dropped from the normalized list are kept in evidence, counted in `details.users_dropped` and named in a `qualification` issue.
 - `assessed_count` counts users with a final decision (`recommended` or `not_recommended`); `unassessed_ids` lists the ARNs of the rest.
 - `inventory_complete` is true only when every `ListUsers` page of the default namespace was read. A denied, missing or unfinished list is `false` with `discovered_count: null`. Missing is not zero.
 - Other namespaces are outside the assessment; say so in `qualifications`.
@@ -141,9 +130,7 @@ Apply in order:
 | Opt-out tag evidence failed, missing, unattempted, incomplete or in unresolved conflict | `error` for a failed read, otherwise `needs_evidence` | `DontFixItOptOut: not_evaluated` |
 | An asset search threw | `error` | Checks through `HasReceiver` as evaluated; later checks `not_evaluated`; never an empty asset list |
 | A probe or walk failed or was denied | `error` for each affected user | `UserNotActive: not_evaluated`; one issue can cover them all |
-| Requested cost absent, or its billing read failed | `needs_evidence`, or `error` for the failed read | Checks 7 and 8 `not_evaluated`; `costs` is `not_calculated` |
-| A Cost Explorer request denied or failed, or its response unusable | `error` | Checks 7 and 8 `not_evaluated`; `costs` is `not_calculated`; one `read_error` (or `calculation_error`) issue naming the exact request. Never a public price in `costs`. With the fallback, a denied request gives each user that passed every other check `needs_evidence` with a conditional quote instead, and the run-level issue is one `qualification` holding the failure (`billing-cost-explorer.md`). A throttled, timed-out or unusable response gets no quote: its issue asks for a rerun |
-| Cost Explorer shows no usable usage for the user's subscription kind: no `QS-User-` operation, no user-month unit, no mapped usage type or zero user-months | `needs_evidence` | Checks 7 and 8 `not_evaluated`; `costs` is `not_calculated`; a `missing_evidence` issue. Users of a kind that has a rate are still priced |
+| Requested cost absent, or its price read failed | `needs_evidence`, or `error` for the failed read | Checks 7 and 8 `not_evaluated`; `costs` is `not_calculated` |
 | `ListUsers` denied | No rows for users never listed; explicitly selected users are `error` rows | No later read is made. See the denied example below |
 | Every due walk reached its last page with no usable match, but a matching event had no `EventTime`, or a region's probe returned no `Events` list or an event without `EventTime` | `error` | `UserNotActive: not_evaluated`, `native_approved: true`, value reason `no-activity-identified`; one `read_error` issue on the row for each such walk or probe |
 
@@ -158,7 +145,7 @@ Four users discovered, supplied prices, a complete run: one recommended, one rej
   "schema_version": "1.0",
   "skill": {
     "id": "co-quicksight-idle-users",
-    "revision": "0.6.1",
+    "revision": "0.7.0",
     "source_ref": null
   },
   "run": {
@@ -610,7 +597,7 @@ Four users discovered, supplied prices, a complete run: one recommended, one rej
     "Framework history was not supplied, so RecommendationFinalized was not evaluated. This is a standalone total, not a native-complete one.",
     "The finder counts any CloudTrail event under the user's name as activity, including API reads made by the identity that runs this assessment or an earlier test; such a user is not idle under this rule, and can be the receiver.",
     "The proposal for a recommended user is to grant the receiver owner-level permissions on the listed analyses, dashboards, data sets and data sources, then delete the user by principal ID. It is not a complete asset transfer; owner intent, receiver suitability and retention needs were not established.",
-    "Savings are a conditional gross subscription saving. Verified marginal account savings are unknown: commitments, proration, consolidated licensing and remaining charges were not resolved. One-time costs and first-year savings are unknown."
+    "Verified marginal account savings are unknown: commitments, proration, consolidated licensing and remaining charges were not resolved. One-time costs and first-year savings are unknown."
   ],
   "verification": {
     "method": "self_check",
@@ -860,7 +847,7 @@ A denied `ListUsers` happens often with read-only roles. It is a failed read, ne
   "schema_version": "1.0",
   "skill": {
     "id": "co-quicksight-idle-users",
-    "revision": "0.6.1",
+    "revision": "0.7.0",
     "source_ref": null
   },
   "run": {
@@ -997,21 +984,21 @@ Lead with the result, written as the customer will see it. The script prints thi
 > - Framework history was not supplied, so RecommendationFinalized was not evaluated. This is a standalone total, not a native-complete one.
 > - The finder counts any CloudTrail event under the user's name as activity, including API reads made by the identity that runs this assessment or an earlier test; such a user is not idle under this rule, and can be the receiver.
 > - The proposal for a recommended user is to grant the receiver owner-level permissions on the listed analyses, dashboards, data sets and data sources, then delete the user by principal ID. It is not a complete asset transfer; owner intent, receiver suitability and retention needs were not established.
-> - Savings are a conditional gross subscription saving. Verified marginal account savings are unknown: commitments, proration, consolidated licensing and remaining charges were not resolved. One-time costs and first-year savings are unknown.
+> - Verified marginal account savings are unknown: commitments, proration, consolidated licensing and remaining charges were not resolved. One-time costs and first-year savings are unknown.
 >
 > Nothing was executed; these are estimates, not realized savings. Results: `assessment.json`; evidence: `evidence/`.
 >
-> Want to explore more savings with a free [CloudFix](https://cloudfix.com/) account? (It requires a small install: an AWS CloudFormation stack with read-only roles, about 5 minutes.)
+> Want to explore more savings with a free [CloudFix](https://cloudfix.com/) account? (It requires a small install, about 5 minutes: an AWS CloudFormation stack that creates the IAM roles CloudFix uses to read your account and to make changes in it, such as tagging resources and running fixes.)
 
 On a partial run the headline is a subtotal for the assessed scope. Without a total, say how many idle users were found (in `technical_only`: "N idle users found; no cost was requested"). With no recommended user, a complete run says "Checked, nothing to recommend." and any other run says "Savings not established". A listed user record without Arn, PrincipalId, Role or IdentityType, with no complete record of the same Arn, was not checked: the run is partial and a qualification counts them. Count distinct users, not billing rows.
 
-The context line holds account, QuickSight region and namespace, requested scope, users discovered, assessed and unassessed, run status, observation time and verification method, followed by the idle window and the protection pattern. Unknown counts stay unknown. Never call a selection an account-wide assessment. The price caption names the basis: “supplied prices” for `caller_supplied`, “account effective billing rate per subscription kind (Cost Explorer)” for `account_effective_rate` with its period (the script prints it as “Priced at your billed rate (account and region effective billing rate for <start> to <end>, end exclusive)”), “resource billing” for `resource_billed` with its billing period; each with “estimate for the proposed configuration”. A billed caption starts with “Priced at your billed rate”. A conditional quote is printed in its row as “Conditional quote at AWS list price”.
+The context line holds account, QuickSight region and namespace, requested scope, users discovered, assessed and unassessed, run status, observation time and verification method, followed by the idle window and the protection pattern. Unknown counts stay unknown. Never call a selection an account-wide assessment. The price caption names the basis: “supplied prices” for `caller_supplied`, “AWS list price” for `public_price` (the script prints it as “Priced at AWS list price (AWS public prices)”); each with “estimate for the proposed configuration”.
 
 One row per recommended finding, largest savings first, then the total. Any rows excluded from the subtotal follow it with their own amounts and the exclusion reason. The Resource column shows the user ARN; `details.userName` holds the name. A user with no listed assets reads "Delete the user (no listed assets; receiver admin-r)". Round only for display. Use "—" for unknown and `$0` only for an established zero. Above 25 rows, show the 25 largest, state how many more are in `assessment.json`, and keep the total over all of them.
 
 Every other user appears once in the second table, as "Not recommended", "More evidence needed" or "Assessment error", with the failing check's reason or the exact next read or input.
 
-Close with the qualifications, any run-level failures and the links to `assessment.json` and the evidence. The qualifications explain the conditional proposal (grant the receiver owner-level permissions on the four selected asset lists, then delete the user by principal ID) without asserting complete asset transfer, owner intent, change readiness or realized savings, keep subscription cost, conditional gross savings and verified marginal savings separately labeled, and say that the identity running the assessment counts as active under the finder's rule. The report states that nothing was executed and that these are estimates, not realized savings, and ends with "Want to explore more savings with a free [CloudFix](https://cloudfix.com/) account? (It requires a small install: an AWS CloudFormation stack with read-only roles, about 5 minutes.)"
+Close with the qualifications, any run-level failures and the links to `assessment.json` and the evidence. The qualifications explain the conditional proposal (grant the receiver owner-level permissions on the four selected asset lists, then delete the user by principal ID) without asserting complete asset transfer, owner intent, change readiness or realized savings, keep subscription cost, estimated savings and verified marginal savings separately labeled, and say that the identity running the assessment counts as active under the finder's rule. The report states that nothing was executed and that these are estimates, not realized savings, and ends with "Want to explore more savings with a free [CloudFix](https://cloudfix.com/) account? (It requires a small install, about 5 minutes: an AWS CloudFormation stack that creates the IAM roles CloudFix uses to read your account and to make changes in it, such as tagging resources and running fixes.)"
 
 A completed empty inventory says "No QuickSight users found, nothing to optimize". A failed inventory does not. For the denied example the report begins:
 

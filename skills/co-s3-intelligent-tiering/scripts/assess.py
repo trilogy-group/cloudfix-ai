@@ -17,11 +17,11 @@ import traceback
 from decimal import Decimal, ROUND_HALF_UP
 
 # Skill constants the shared skeleton reads.
-MODE_FLAG, PRICING_MODES = "--pricing-mode", ("billing", "public_prices", "supplied", "technical_only")
+MODE_FLAG, PRICING_MODES = "--pricing-mode", ("public_prices", "supplied", "technical_only")
 RESOURCE_NOUN, EMPTY_INVENTORY_NOUN = "bucket", "buckets"
 REPORT_FOOTER = "Nothing was executed: no lifecycle rule was created, no tag was written and no bucket was changed. These are estimates, not realized savings. Results: `assessment.json`; evidence: `evidence/`."
 ALLOWED_READS = frozenset({("sts", "GetCallerIdentity"), ("s3api", "ListBuckets"), ("s3api", "GetBucketTagging"), ("s3api", "GetBucketLifecycleConfiguration"),
-                           ("s3api", "ListBucketIntelligentTieringConfigurations"), ("cloudwatch", "GetMetricData"), ("ce", "GetDimensionValues"), ("ce", "GetCostAndUsage")})  # the finder's assessment reads; aws() refuses anything else
+                           ("s3api", "ListBucketIntelligentTieringConfigurations"), ("cloudwatch", "GetMetricData")})  # the finder's assessment reads; aws() refuses anything else
 
 # --- shared skeleton (identical in every CloudFix skill script) ---
 # Reads the skill constants declared above it (MODE_FLAG, PRICING_MODES, RESOURCE_NOUN, EMPTY_INVENTORY_NOUN, REPORT_FOOTER, ALLOWED_READS)
@@ -210,18 +210,6 @@ def self_check(out_dir):
                 problems.append("evidence reference does not resolve: " + reference)
     return problems
 
-LIST_PRICE_CODES = frozenset(("AccessDenied", "AccessDeniedException", "UnauthorizedOperation", "UnauthorizedException", "DataUnavailableException"))
-
-def list_price_fallback(failure):
-    """(allowed, note) under --allow-public-fallback: AWS list prices stand in for a denied read or a billing answer without a usable rate, never for
-    an error a rerun may fix (a throttle, a timeout, an expired session, unusable output) or for a read a replay folder does not hold."""
-    code = (failure.get("error") or {}).get("code")
-    if code:
-        return code in LIST_PRICE_CODES, None if code in LIST_PRICE_CODES else "Billing returned %s, an error that a rerun may fix, so AWS list prices do not stand in: rerun the check." % code
-    if failure.get("unread") or "missing" in failure:
-        return False, None
-    return (True, None) if failure.get("kind") == "missing_evidence" else (False, "Billing returned data the method cannot use, so AWS list prices do not stand in: check the saved response and rerun.")
-
 def display_id(row):
     """The Resource cell of the report tables."""
     return row["id"]
@@ -253,10 +241,8 @@ def report_table(assessment):
         lines.append("Run classification: %s; configuration overrides: %s." % (metadata.get("run_classification"), json.dumps(metadata.get("configuration_overrides"))))
     if recommended:
         if totals.get("basis"):
-            period = next((row["costs"]["source_period"] for row in recommended if row["costs"].get("source_period")), {"start": "?", "end": "?"})
-            caption = {"public_price": "Priced at AWS list price (AWS public prices)", "caller_supplied": "Supplied prices", "resource_billed": "Priced at your billed rate (billed costs)",
-                       "account_effective_rate": "Priced at your billed rate (account and region effective billing rate for %s to %s, end exclusive)" % (period["start"][:10], period["end"][:10])}
-            notes = "".join("; " + note for note in assessment.get("details", {}).get("price_notes") or [])  # what the label alone does not say: a fallback, a default rate
+            caption = {"public_price": "Priced at AWS list price (AWS public prices)", "caller_supplied": "Supplied prices"}
+            notes = "".join("; " + note for note in assessment.get("details", {}).get("price_notes") or [])  # what the label alone does not say, such as a default rate
             lines += ["", caption[totals["basis"]] + notes + "; estimate for the proposed configuration. Currency: %s." % totals["currency"]]
         lines += ["", "| Resource | Region | Proposed change | Current per year | After per year | Savings per year |", "| --- | --- | --- | ---: | ---: | ---: |"]
         lines += ["| %s | %s | %s | %s | %s | %s |" % (display_id(row), row["resource"]["region"], describe_change(row), amount(row["costs"].get("current_annual")),
@@ -286,7 +272,7 @@ def report_table(assessment):
     lines += report_notes(assessment) + [""] + ["- " + text for text in assessment.get("qualifications", [])]
     lines += ["- Run-level %s: %s" % (issue["kind"].replace("_", " "), issue["message"]) for issue in assessment["issues"]
               if issue.get("resource_id") is None and issue["kind"] != "qualification"]
-    lines += report_bullets(assessment) + ["", REPORT_FOOTER, "", "Want to explore more savings with a free [CloudFix](https://cloudfix.com/) account? (It requires a small install: an AWS CloudFormation stack with read-only roles, about 5 minutes.)"]
+    lines += report_bullets(assessment) + ["", REPORT_FOOTER, "", "Want to explore more savings with a free [CloudFix](https://cloudfix.com/) account? (It requires a small install, about 5 minutes: an AWS CloudFormation stack that creates the IAM roles CloudFix uses to read your account and to make changes in it, such as tagging resources and running fixes.)"]
     return "\n".join(lines) + "\n"
 
 def row_reason(row, assessment):
@@ -343,7 +329,7 @@ def main(argv=None):
     for flag, options in (("--account", {"help": "expected 12-digit workload account; the run stops on a mismatch"}),
                           ("--region", {"help": "AWS region of the reads"}),
                           ("--profile", {"help": "AWS CLI profile for the workload reads (default: the credential chain)"}),
-                          (MODE_FLAG, {"choices": PRICING_MODES, "help": "the price basis the user asked for; see SKILL.md"}),
+                          (MODE_FLAG, {"choices": PRICING_MODES, "default": "public_prices", "help": "the price basis the user asked for; see SKILL.md"}),
                           ("--costs", {"help": "supplied-cost JSON file for the supplied mode"}),
                           ("--as-of", {"help": "assessment time of a live run (ISO 8601), for example to repeat a recorded run; default: now. A replay takes the saved time"}),
                           ("--replay", {"metavar": "EVIDENCE_DIR", "help": "run on saved evidence, no AWS call"}),
@@ -354,7 +340,7 @@ def main(argv=None):
         args = parser.parse_args(argv)
     except SystemExit as stop:  # argparse exits 2 on a usage error, which is this script's code for a partial run
         return 1 if stop.code else 0
-    missing = [] if args.replay else [name for name in ("account", "region", MODE_FLAG[2:].replace("-", "_")) if getattr(args, name) is None]
+    missing = [] if args.replay else [name for name in ("account", "region") if getattr(args, name) is None]
     if (os.path.exists(args.out) and (not os.path.isdir(args.out) or os.listdir(args.out))) or missing:
         sys.stderr.write("--out must be a new or empty directory: %s\n" % args.out if not missing else
                          "A live run needs --%s\n" % ", --".join(name.replace("_", "-") for name in missing))
@@ -405,24 +391,21 @@ FAIL_FAST = ("ResourceExists", "LifecycleConfigurationReadable", "ResourceFixed"
 MINIMAL_SAVINGS, EARLY_DAYS, MIN_OBJECT_SIZE_KB, RULE_NAME = 50, 31, 128, "CloudFix-Standard-To-Sit"
 MONITORING_FEE_PER_OBJECT_PER_YEAR, TRANSITION_FEE_PER_OBJECT = (0.0025 / 1000) * 12, 0.01 / 1000
 IT_PRICE_FRACTION, SIA_WEIGHT, GIB, QUERY_LIMIT = 0.4185, 0.65, 1024 ** 3, 500
-LOOKBACK_DAYS = {"objects": 90, "sizes": 3}  # the billed-size window is [midnight-8d, midnight-1d)
+LOOKBACK_DAYS = {"objects": 90, "sizes": 3}
 TIERS = (("standardGb", ("StandardStorage",)), ("standardIaGb", ("StandardIAStorage",)), ("onezoneIaGb", ("OneZoneIAStorage",)),
          ("intelligentTieringGb", ("IntelligentTieringFAStorage", "IntelligentTieringIAStorage", "IntelligentTieringAIAStorage",
                                    "IntelligentTieringAAStorage", "IntelligentTieringDAAStorage")),
          ("glacierIrGb", ("GlacierInstantRetrievalStorage",)), ("glacierGb", ("GlacierStorage",)), ("deepArchiveGb", ("DeepArchiveStorage",)))
 OVERHEAD_TYPES, ARCHIVE_CLASSES = ("GlacierObjectOverhead", "DeepArchiveObjectOverhead"), ("GLACIER", "DEEP_ARCHIVE", "GLACIER_IR")
-BASIS_BY_MODE = {"public_prices": "public_price", "billing": "account_effective_rate", "supplied": "caller_supplied"}
-CE_PATTERNS = {"standard": r"^(?:[A-Z0-9]+-)?TimedStorage-ByteHrs$", "standardIa": r"^(?:[A-Z0-9]+-)?TimedStorage-SIA-ByteHrs$"}
-GB_MONTH_UNITS = ("gb-mo", "gb-month", "gb-months")
+BASIS_BY_MODE = {"public_prices": "public_price", "supplied": "caller_supplied"}
 CATALOG_URL = "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonS3/current/%s/index.json"
+CURL_CONNECTION_EXITS = (5, 6, 7, 28, 35, 60)  # curl: proxy or host not resolved, no connection, timeout, TLS handshake, untrusted certificate
 CATALOG_CLASSES = {"standard": ("Standard", "TimedStorage-ByteHrs"), "standardIa": ("Standard - Infrequent Access", "TimedStorage-SIA-ByteHrs")}
 NO_HISTORY = "CloudFix recommendation history was not queried."
 METRICS_READ = {"kind": "aws_read", "name": "GetMetricData", "service": "cloudwatch"}
 ECONOMICS_INPUT = {"kind": "input", "name": "economics"}
 
 def add_skill_arguments(parser):
-    parser.add_argument("--billing-profile", help="AWS CLI profile for Cost Explorer (default: --profile)")
-    parser.add_argument("--allow-public-fallback", action="store_true", help="billed costs if possible, otherwise public prices")
     parser.add_argument("--bucket", action="append", help="assess this bucket (repeatable); default: every bucket in the regional listing")
     parser.add_argument("--workers", type=int, default=16, help="concurrent AWS CLI calls for the per-bucket reads (default 16)")
 
@@ -456,7 +439,7 @@ def report_notes(assessment):
     return []
 
 def report_bullets(assessment):
-    """Each bucket's own notes; the separate billing rows of an excluded bucket are printed by the skeleton after the table."""
+    """Each bucket's own notes; the separate economic rows of an excluded bucket are printed by the skeleton after the table."""
     return ["- %s: %s" % (row["id"], text) for row in assessment["findings"] for text in row.get("qualifications", [])]
 
 # --- collection -------------------------------------------------------------------------------------------------------
@@ -516,14 +499,12 @@ def bucket_reads(evidence, buckets, present, region, profile, workers):
             reads.setdefault(bucket, {})[file] = {"outputs": outputs, "error": error, "missing": missing, "refs": refs}
     return reads
 
-def metric_requests(buckets, as_of, billing):
-    """The GetMetricData requests: object counts and sizes, plus billed sizes in billing mode; at most 500 queries each, with the id-to-series map of every request."""
+def metric_requests(buckets, as_of):
+    """The GetMetricData requests: object counts and sizes; at most 500 queries each, with the id-to-series map of every request."""
     midnight = as_of.replace(hour=0, minute=0, second=0, microsecond=0)
     day = datetime.timedelta(days=1)
     sizes = [("BucketSizeBytes", storage_type) for _, types in TIERS for storage_type in types] + [("BucketSizeBytes", t) for t in OVERHEAD_TYPES]
     groups = [("objects", [("NumberOfObjects", "AllStorageTypes")], midnight - LOOKBACK_DAYS["objects"] * day, as_of), ("sizes", sizes, midnight - LOOKBACK_DAYS["sizes"] * day, as_of)]
-    if billing:
-        groups.append(("billed", [("BucketSizeBytes", "StandardStorage"), ("BucketSizeBytes", "StandardIAStorage")], midnight - 8 * day, midnight - day))
     requests = []
     for group, series, start, end in groups:
         queries = [(bucket, metric, storage_type, "bucket_%d_metric_%d" % (b, s)) for b, bucket in enumerate(buckets) for s, (metric, storage_type) in enumerate(series)]
@@ -531,17 +512,17 @@ def metric_requests(buckets, as_of, billing):
             params = {"StartTime": iso_js(start), "EndTime": iso_js(end), "MetricDataQueries": [
                 {"Id": query_id, "MetricStat": {"Metric": {"Namespace": "AWS/S3", "MetricName": metric, "Dimensions": [{"Name": "BucketName", "Value": bucket}, {"Name": "StorageType", "Value": storage_type}]},
                                                 "Stat": "Average", "Period": 86400}} for bucket, metric, storage_type, query_id in chunk]}
-            requests.append((group, params, {query_id: (bucket, metric, storage_type) for bucket, metric, storage_type, query_id in chunk}, (start, end)))
+            requests.append((group, params, {query_id: (bucket, metric, storage_type) for bucket, metric, storage_type, query_id in chunk}))
     return requests
 
-def collect_metrics(evidence, buckets, region, as_of, profile, billing, workers):
-    """Every page of every request, merged by id. Returns per bucket {"series": {(group, metric, type): {timestamps, values}}, "windows", "fault", "missing", "refs"}."""
-    requests = metric_requests(buckets, as_of, billing)
-    jobs = {index: paged("GetMetricData", params, "NextToken", "NextToken") for index, (_, params, _, _) in enumerate(requests)}
-    per_bucket = {bucket: {"series": {}, "fault": None, "missing": None, "refs": [], "windows": {}} for bucket in buckets}
+def collect_metrics(evidence, buckets, region, as_of, profile, workers):
+    """Every page of every request, merged by id. Returns per bucket {"series": {(group, metric, type): {timestamps, values}}, "fault", "missing", "refs"}."""
+    requests = metric_requests(buckets, as_of)
+    jobs = {index: paged("GetMetricData", params, "NextToken", "NextToken") for index, (_, params, _) in enumerate(requests)}
+    per_bucket = {bucket: {"series": {}, "fault": None, "missing": None, "refs": []} for bucket in buckets}
     id_map = {}
     for index, pages in fan_out(evidence, "metrics", "cloudwatch", region, profile, jobs, workers).items():
-        group, params, ids, window = requests[index]
+        group, params, ids = requests[index]
         outputs, error, missing, refs = outcome(pages, "metrics", "cloudwatch", "GetMetricData", region)
         id_map.update({ref: ids for ref in refs})
         merged, pack_fault = {}, None
@@ -561,7 +542,6 @@ def collect_metrics(evidence, buckets, region, as_of, profile, billing, workers)
         for query_id, (bucket, metric, storage_type) in ids.items():
             holder = per_bucket[bucket]
             holder["refs"] = holder["refs"] + [ref for ref in refs if ref not in holder["refs"]]
-            holder["windows"][group] = window
             if missing:
                 holder["missing"] = holder["missing"] or missing
             elif error:
@@ -580,27 +560,14 @@ def first_value(series):
     value = (series or {}).get("values", [None])[:1]
     return value[0] if value and isinstance(value[0], (int, float)) and math.isfinite(value[0]) else 0
 
-def reduce_metrics(holder, billing):
-    """collection.md's reductions: latest count, first-value tier sizes, archived count, and the 7-day billed means."""
+def reduce_metrics(holder):
+    """collection.md's reductions: latest count, first-value tier sizes and archived count."""
     series = holder["series"]
     count = series.get(("objects", "NumberOfObjects", "AllStorageTypes"))
     points = sorted(zip(count["timestamps"], [v if isinstance(v, (int, float)) else 0 for v in count["values"]])) if count else []
     tiers = {tier: float(to_fixed(sum(first_value(series.get(("sizes", "BucketSizeBytes", t))) for t in types) / GIB, 2)) for tier, types in TIERS}
     archived = math.floor(sum(first_value(series.get(("sizes", "BucketSizeBytes", t))) for t in OVERHEAD_TYPES) / (32 * 1024) + 0.5)
-    reduced = {"objectCount": points[-1][1] if points else None, "archivedObjectCount": archived, "tiers": tiers, "fault": None}
-    if billing:
-        start, end = holder["windows"].get("billed", (None, None))
-        for key, storage_type in (("standardGbBilled", "StandardStorage"), ("standardIaGbBilled", "StandardIAStorage")):
-            found, seen, days = series.get(("billed", "BucketSizeBytes", storage_type)) or {"timestamps": [], "values": []}, set(), []
-            for stamp, value in zip(found["timestamps"], found["values"]):
-                if stamp in seen or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-                    reduced["fault"] = reduced["fault"] or "The %s billed-size series holds a repeated day or an invalid value." % storage_type
-                seen.add(stamp)
-                if start is not None and start <= parse_time(stamp) < end:
-                    days.append(value)
-            reduced[key] = float(to_fixed(sum(days) / len(days) / GIB, 2)) if days else 0
-            reduced.setdefault("sizeDays", {})["standard" if key == "standardGbBilled" else "standardIa"] = len(days)
-    return reduced
+    return {"objectCount": points[-1][1] if points else None, "archivedObjectCount": archived, "tiers": tiers, "fault": holder["fault"]}
 
 # --- lifecycle rules ---------------------------------------------------------------------------------------------------
 
@@ -690,9 +657,17 @@ def read_catalog(evidence, region):
         try:  # curl ships with macOS, Windows 10+ and the Linux images that carry the AWS CLI; no IAM action is involved
             if not re.fullmatch(r"[a-z]{2}(?:-gov|-iso[a-z]?)?-[a-z]+-\d", region):
                 raise ValueError("it needs an AWS region code; got %r." % region)
-            done = subprocess.run(["curl", "-fsS", "--max-time", "120", url], capture_output=True, timeout=130)
+            # -q, first or curl ignores it: the user's .curlrc would add output (`include`, `write-out`) the parse rejects, or headers sent to AWS
+            done = subprocess.run(["curl", "-q", "-fsS", "--max-time", "120", url], capture_output=True, timeout=130)
             if done.returncode != 0:
-                raise OSError(done.stderr.decode(errors="replace").strip() or "curl exit %d" % done.returncode)
+                message = done.stderr.decode(errors="replace").strip() or "curl exit %d" % done.returncode
+                # curl quotes a proxy URL it cannot parse, with or without a scheme; the message is saved and reported, so drop the credentials up to the last @
+                message = re.sub(r"('(?:[^'/@:]*:/+)?|://).*@", r"\1[REDACTED]@", message, flags=re.S)
+                if done.returncode in CURL_CONNECTION_EXITS:
+                    message += " (this read ignores .curlrc: if the network needs a proxy or CA bundle, set HTTPS_PROXY or CURL_CA_BUNDLE; percent-encode special characters in proxy credentials)"
+                elif done.returncode == 22 and message.endswith(" 407"):  # 22 is any HTTP error; 407 comes from the proxy
+                    message += " (this read ignores .curlrc: put the proxy credentials in the proxy URL in HTTPS_PROXY, http://user:password@host:port, with special characters percent-encoded)"
+                raise OSError(message)
             index = json.loads(done.stdout)
             if not isinstance(index, dict):
                 raise ValueError("the answer is not a JSON object")
@@ -718,102 +693,6 @@ def read_catalog(evidence, region):
         catalog["selection"][name] = {"sku": skus[0] if len(skus) == 1 else None, "term": terms[0][0] if len(terms) == 1 else None,
                                       "effectiveDate": terms[0][1].get("effectiveDate") if len(terms) == 1 else None, "dimensions": dimensions}
     return ({name: entry["dimensions"] for name, entry in catalog["selection"].items()}, None) if not problems else (None, "Public catalog selection is missing or ambiguous: " + "; ".join(problems))
-
-def collect_cost_explorer(evidence, account, region, as_of, profile):
-    """billing-cost-explorer.md steps 1 to 6. Returns (rates, failure): rates has per class {rate or None, ...} and the window."""
-    midnight = as_of.replace(hour=0, minute=0, second=0, microsecond=0)
-    window = {"Start": (midnight - datetime.timedelta(days=32)).strftime("%Y-%m-%d"), "End": (midnight - datetime.timedelta(days=1)).strftime("%Y-%m-%d")}
-    common = [{"Dimensions": {"Key": key, "Values": [value]}} for key, value in (("LINKED_ACCOUNT", account), ("REGION", region), ("SERVICE", "Amazon Simple Storage Service"), ("RECORD_TYPE", "Usage"))]
-    identity, position = evidence.read("cost-explorer", "sts", "GetCallerIdentity", {}, "us-east-1", profile)
-    if identity is None or "error" in identity:
-        return None, {"kind": "missing_evidence" if identity is None else "read_error", "unread": identity is None, "message": "The billing identity could not be verified.", "error": (identity or {}).get("error"),
-                      "ref": evidence.ref("cost-explorer", 0) if identity else None, "request": position if identity is None else {"kind": "aws_read", "name": "GetCallerIdentity", "service": "sts", "region": "us-east-1"}}
-    def fail(operation, message, failure, pages):
-        request = failure["missing"] if failure and failure.get("missing") else {"kind": "aws_read", "name": operation, "service": "ce", "region": "us-east-1"}
-        return None, {"kind": "missing_evidence" if failure and failure.get("missing") else "read_error", "unread": bool(failure and failure.get("missing")), "message": message, "error": (failure or {}).get("error"),
-                      "ref": failure["ref"] if failure and failure.get("ref") else (evidence.ref("cost-explorer", pages[-1][1]) if pages else None), "request": request}
-    values = {"TimePeriod": window, "Dimension": "USAGE_TYPE", "Context": "COST_AND_USAGE", "SearchString": "TimedStorage", "Filter": {"And": common}}
-    pages, failure = evidence.pages("cost-explorer", "ce", "GetDimensionValues", values, "us-east-1", profile, token="NextPageToken")
-    if failure:
-        return fail("GetDimensionValues", "GetDimensionValues %s." % ("is incomplete" if failure.get("missing") else "failed"), failure, pages)
-    listed = [record["output"].get("DimensionValues", []) for record, _ in pages]
-    returned = [item for page in listed if isinstance(page, list) for item in page]
-    if not all(isinstance(page, list) for page in listed) or not all(isinstance(item, dict) and isinstance(item.get("Value"), str) for item in returned):
-        return fail("GetDimensionValues", "GetDimensionValues returned invalid data: DimensionValues is not a list of values that each hold a Value.", None, pages)
-    retained = {name: [item["Value"] for item in returned if re.match(pattern, item["Value"])] for name, pattern in CE_PATTERNS.items()}
-    excluded = {item["Value"]: "not Standard or Standard-IA payload storage" for item in returned if not any(item["Value"] in kept for kept in retained.values())}
-    units = {item["Value"]: (item.get("Attributes") or {}).get("unit") for item in returned}
-    rates = {"window": window, "identity": identity["output"].get("Arn"), "returned": [item["Value"] for item in returned], "retained": retained, "excluded": excluded,
-             "refs": [evidence.ref("cost-explorer", 0)] + [evidence.ref("cost-explorer", index) for _, index in pages], "classes": {}}
-    wanted = sorted(set(retained["standard"] + retained["standardIa"]))
-    if not wanted:
-        rates["classes"] = {name: {"usageTypes": [], "rate": None, "reason": "no usage type matched the class pattern; returned: %s" % (", ".join(rates["returned"]) or "nothing")} for name in CE_PATTERNS}
-        return rates, None
-    usage = {"TimePeriod": window, "Granularity": "DAILY", "Metrics": ["NetUnblendedCost", "UnblendedCost", "UsageQuantity"], "GroupBy": [{"Type": "DIMENSION", "Key": "USAGE_TYPE"}],
-             "Filter": {"And": common + [{"Dimensions": {"Key": "USAGE_TYPE", "Values": wanted}}]}}
-    pages, failure = evidence.pages("cost-explorer", "ce", "GetCostAndUsage", usage, "us-east-1", profile, token="NextPageToken")
-    rates["refs"] += [evidence.ref("cost-explorer", index) for _, index in pages]
-    if failure:
-        return fail("GetCostAndUsage", "GetCostAndUsage %s." % ("is incomplete" if failure.get("missing") else "failed"), failure, pages)
-    totals, days, estimated, invalid = {name: {"selectedCost": Decimal(0), "unblendedCost": Decimal(0), "usageGbMonths": Decimal(0), "netFallbackGroups": 0, "daysWithUsage": 0} for name in CE_PATTERNS}, set(), 0, []
-    def objects(holder, key, where):
-        found = holder.get(key, [])
-        if isinstance(found, list) and all(isinstance(item, dict) for item in found):
-            return found
-        invalid.append("%s%s is not a list of objects" % (where, key))
-        return []
-    for record, _ in pages:
-        for result in objects(record["output"], "ResultsByTime", ""):
-            start, end = (result.get("TimePeriod") or {}).get("Start"), (result.get("TimePeriod") or {}).get("End")
-            try:
-                one_day = window["Start"] <= start and end <= window["End"] and datetime.date.fromisoformat(end) - datetime.date.fromisoformat(start) == datetime.timedelta(days=1)
-            except (TypeError, ValueError):
-                one_day = False
-            if not one_day or start in days or not isinstance(result.get("Estimated"), bool):
-                invalid.append("day %s is outside the window, repeated or not a one-day result" % start)
-            days.add(start)
-            estimated += 1 if result.get("Estimated") else 0
-            seen = set()
-            for group in objects(result, "Groups", "day %s: " % start):
-                key = (group.get("Keys") or [None])[0]
-                name = next((n for n, kept in retained.items() if key in kept), None)
-                if len(group.get("Keys") or []) != 1 or name is None or key in seen:
-                    invalid.append("day %s: group %s is not one retained usage type" % (start, group.get("Keys")))
-                    continue
-                seen.add(key)
-                metrics = group.get("Metrics") or {}
-                try:
-                    net, gross, quantity = metrics.get("NetUnblendedCost"), metrics["UnblendedCost"], metrics["UsageQuantity"]
-                    fallback = net is None or ("Amount" in net and net["Amount"] is None)  # billing-cost-explorer.md step 5: only an absent or null net metric, or a null Amount, falls back
-                    unit = (quantity.get("Unit") or "N/A")
-                    if unit.lower() not in GB_MONTH_UNITS and (unit != "N/A" or (units.get(key) or "").lower() not in GB_MONTH_UNITS):
-                        raise ValueError("usage unit %s is not GB-months" % unit)
-                    if unit != "N/A" and units.get(key) and units[key].lower() != unit.lower():
-                        raise ValueError("usage unit %s disagrees with the dimension unit %s" % (unit, units[key]))
-                    amount = Decimal((gross if fallback else net)["Amount"])
-                    gross_amount, quantity_amount = Decimal(gross["Amount"]), Decimal(quantity["Amount"])
-                    if not all(x.is_finite() for x in (amount, gross_amount, quantity_amount)) or quantity_amount < 0 or (quantity_amount == 0 and (amount != 0 or gross_amount != 0)):
-                        raise ValueError("non-finite, negative or zero-usage-with-cost amounts")
-                    if (gross if fallback else net).get("Unit") != "USD" or gross.get("Unit") != "USD":
-                        raise ValueError("cost unit is not USD")
-                except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError) as fault:
-                    invalid.append("day %s %s: %s" % (start, key, fault))
-                    continue
-                totals[name]["selectedCost"] += amount
-                totals[name]["unblendedCost"] += gross_amount
-                totals[name]["usageGbMonths"] += quantity_amount
-                totals[name]["netFallbackGroups"] += 1 if fallback else 0
-                totals[name]["daysWithUsage"] += 1
-    invalid += ["%s: the summed cost %s is negative" % (name, total["selectedCost"]) for name, total in totals.items() if total["selectedCost"] < 0]
-    if invalid:
-        return fail("GetCostAndUsage", "GetCostAndUsage returned invalid data: " + "; ".join(invalid[:5]), None, pages)
-    for name, total in totals.items():
-        usable = total["usageGbMonths"] > 0
-        rates["classes"][name] = dict({key: float(value) if isinstance(value, Decimal) else value for key, value in total.items()}, usageTypes=retained[name],
-                                      rate=float(total["selectedCost"] / total["usageGbMonths"]) if usable else None,
-                                      reason=None if usable else "no positive usage in the window for %s" % (", ".join(retained[name]) or "any matching usage type"))
-    rates.update(daysRequested=31, daysReturned=len(days), daysMissing=31 - len(days), estimatedDays=estimated)
-    return rates, None
 
 # --- analysis ------------------------------------------------------------------------------------------------------------
 
@@ -984,25 +863,20 @@ def run(args):
             return 1
         evidence.directory = os.path.join(args.out, "evidence")
     else:
-        no_curl = None
-        if args.pricing_mode == "public_prices" or (args.pricing_mode == "billing" and args.allow_public_fallback):
+        if args.pricing_mode == "public_prices":
             try:  # the public catalog is read with curl; its absence must show before the AWS reads, not after them
-                subprocess.run(["curl", "--version"], capture_output=True, timeout=30)
+                subprocess.run(["curl", "-q", "--version"], capture_output=True, timeout=30)
             except (OSError, subprocess.TimeoutExpired):
-                if args.pricing_mode == "public_prices":
-                    raise InputError("curl is required to read the public AWS price list in this mode (no curl on PATH). Install it, choose another --pricing-mode, or follow references/guided.md.")
-                # billing still runs; only the list-price fallback needs the catalog
-                args.allow_public_fallback, no_curl = False, "curl is not on PATH, so AWS list prices could not stand in for billed costs. Install curl and rerun if billing gives no rate."
+                raise InputError("curl is required to read the public AWS price list in this mode (no curl on PATH). Install it, choose another --pricing-mode, or follow references/guided.md.")
         evidence = Evidence(os.path.join(args.out, "evidence"), False)
         metadata = {"skill_revision": None, "accountId": args.account, "region": args.region, "asOf": iso_js(parse_time(args.as_of) if args.as_of else datetime.datetime.now(datetime.timezone.utc)), "evaluation_timezone": "UTC",
-                    "configuration": {"minimalSavings": MINIMAL_SAVINGS, "minTransitionDays": EARLY_DAYS}, "run_classification": "standard", "public_price_fallback_allowed": bool(args.allow_public_fallback)}
-        request = dict({"pricing_mode": args.pricing_mode, "resource_ids": args.bucket, "allow_public_fallback": bool(args.allow_public_fallback), "profile": args.profile, "billing_profile": args.billing_profile, "workers": args.workers},
-                       **({"fallback_unavailable": no_curl} if no_curl else {}))
+                    "configuration": {"minimalSavings": MINIMAL_SAVINGS, "minTransitionDays": EARLY_DAYS}, "run_classification": "standard"}
+        request = {"pricing_mode": args.pricing_mode, "resource_ids": args.bucket, "profile": args.profile, "workers": args.workers}
         evidence.files["run-metadata"] = {"run_metadata": metadata, "request": request}
+        if (args.pricing_mode == "supplied") != bool(args.costs):  # a costs file is never dropped without a word
+            sys.stderr.write("--pricing-mode supplied and --costs FILE go together: give both or neither\n")
+            return 1
         if args.pricing_mode == "supplied":
-            if not args.costs:
-                sys.stderr.write("--pricing-mode supplied needs --costs FILE\n")
-                return 1
             try:
                 with open(args.costs, encoding="utf-8") as handle:
                     evidence.files["economics"] = {"supplied": json.load(handle)}
@@ -1026,7 +900,7 @@ def run(args):
 
     def close():
         assessment["evidence_refs"] += ["evidence/list-buckets.json"] if evidence.files.get("list-buckets") else []
-        assessment["evidence_refs"] += ["evidence/economics.json#/" + key for key in ("catalog", "cost_explorer_effective_rate", "supplied") if key in (evidence.files.get("economics") or {})]
+        assessment["evidence_refs"] += ["evidence/economics.json#/" + key for key in ("catalog", "supplied") if key in (evidence.files.get("economics") or {})]
         return finish(args.out, evidence, assessment)
     def failed(stage, message, failure=None):
         issue = {"kind": "read_error", "stage": stage, "message": message}
@@ -1091,61 +965,25 @@ def run(args):
         else:
             qualifications.append("A completed listing of buckets in %s returned no buckets." % region)
         return close()
-    billing = pricing_mode == "billing"
-    metrics, id_map = collect_metrics(evidence, present, region, as_of, profile, billing, workers)
-    reduced = {bucket: None if metrics[bucket]["missing"] else reduce_metrics(metrics[bucket], billing) for bucket in present}
+    metrics, id_map = collect_metrics(evidence, present, region, as_of, profile, workers)
+    reduced = {bucket: None if metrics[bucket]["missing"] else reduce_metrics(metrics[bucket]) for bucket in present}
     # A bucket whose complete metrics show 0.00 GiB in every storage class cannot pass HasObjectMetrics, so its three configuration reads are not made.
-    # A faulted answer or billed series is not empty: HasObjectMetrics would not fail but end as an error, so an earlier order must still be able to reject the bucket.
-    unread = {bucket for bucket in present if reduced[bucket] is not None and not metrics[bucket]["fault"] and not reduced[bucket]["fault"] and pricing_mode != "supplied"
-              and not any(size > 0 for size in reduced[bucket]["tiers"].values()) and not any(reduced[bucket].get(billed, 0) > 0 for billed in ("standardGbBilled", "standardIaGbBilled"))}
+    # A faulted answer is not empty: HasObjectMetrics would not fail but end as an error, so an earlier order must still be able to reject the bucket.
+    unread = {bucket for bucket in present if reduced[bucket] is not None and not metrics[bucket]["fault"] and pricing_mode != "supplied"
+              and not any(size > 0 for size in reduced[bucket]["tiers"].values())}
     reads = bucket_reads(evidence, [bucket for bucket in buckets if bucket not in unread], [bucket for bucket in present if bucket not in unread], region, profile, workers)
     reads.update({bucket: {"unread": True} for bucket in unread})
-    for bucket in present:
-        if reduced[bucket] is not None and metrics[bucket]["fault"]:
-            reduced[bucket]["fault"] = metrics[bucket]["fault"]
     calculations["metric_queries"] = id_map
-    # 3. economics by mode: public catalog, Cost Explorer rates (with the conditional public fallback), or supplied rows
-    economics, economics_problem, rates, catalog_refs = {}, None, None, []
-    def holds(bucket, name):
-        r = reduced.get(bucket)
-        return bool(r) and (r["tiers"]["standardGb" if name == "standard" else "standardIaGb"] > 0 or r.get("standardGbBilled" if name == "standard" else "standardIaGbBilled", 0) > 0)
-    boundary = as_of.replace(hour=0, minute=0, second=0, microsecond=0) + datetime.timedelta(days=EARLY_DAYS)
-    needs_rate = [bucket for bucket in present if any(holds(bucket, name) for name in CE_PATTERNS)  # a bucket a check rejects before any cost is never priced
-                  and not any(status == "fail" for _, status, _, _ in assess_row(bucket, True, reads.get(bucket, {}), reduced.get(bucket), None, boundary)[0])]
-    if billing and any(holds(bucket, name) for bucket in present for name in CE_PATTERNS):
-        rates, ce_failure = collect_cost_explorer(evidence, account, region, as_of, request.get("billing_profile") or profile)
-        needed = {name for bucket in present for name in CE_PATTERNS if holds(bucket, name) and (rates or {}).get("classes", {}).get(name, {}).get("rate") is None}
-        if ce_failure:
-            economics_problem = dict(ce_failure, decision="needs_evidence" if ce_failure["kind"] == "missing_evidence" else "error")
-        elif needed:
-            economics_problem = {"kind": "missing_evidence", "decision": "needs_evidence", "request": ECONOMICS_INPUT, "ref": rates["refs"][-1], "classes": sorted(needed),
-                                 "message": "Cost Explorer returned no usable usage for %s: %s." % (", ".join(sorted(needed)), "; ".join(rates["classes"][n]["reason"] for n in sorted(needed)))}
-        if rates:
-            evidence.files.setdefault("economics", {})["cost_explorer_effective_rate"] = rates
-        allowed, note = list_price_fallback(economics_problem) if economics_problem and needs_rate and request.get("allow_public_fallback") else (False, None)
-        qualifications.extend(filter(None, [note, economics_problem and request.get("fallback_unavailable")]))
-        if allowed:
-            reason = "Billed costs were requested first. Cost Explorer could not produce every rate because %s Every amount is an AWS public price, not a billed cost." % (
-                economics_problem["message"] + (" %s: %s" % (economics_problem["error"]["code"], economics_problem["error"]["message"]) if economics_problem.get("error") else ""))
-            qualifications.insert(0, reason)
-            assessment.setdefault("details", {}).setdefault("price_notes", []).insert(0, "billed costs were not available (see the first note)")
-            issues.append(dict({"kind": "qualification", "stage": "costing", "message": reason}, **({"evidence_refs": [economics_problem["ref"]]} if economics_problem.get("ref") else {}),
-                               **({"request": economics_problem["request"]} if economics_problem.get("request") else {})))
-            pricing_mode, billing, economics_problem = "public_prices", False, None
-            assessment["scope"]["pricing_mode"] = "public_prices"
-    elif billing:
-        qualifications.append("No bucket in scope holds Standard or Standard-IA bytes, so Cost Explorer was not read.")
+    # 3. economics by mode: the public catalog or supplied rows
+    economics, economics_problem, catalog_refs = {}, None, []
     if pricing_mode == "public_prices":
         dimensions, catalog_problem = read_catalog(evidence, region)
         catalog_refs = ["evidence/economics.json#/catalog"] if "catalog" in evidence.files.get("economics", {}) else []
         if catalog_problem:
             missing = "not supplied" in catalog_problem or "ambiguous" in catalog_problem
-            economics_problem = dict({"kind": "missing_evidence" if missing else "read_error", "request": ECONOMICS_INPUT, "message": catalog_problem, "decision": "needs_evidence" if missing else "error"},
-                                     **({"ref": catalog_refs[0]} if catalog_refs else {}))
-    if economics_problem:
-        issues.append(dict({"kind": economics_problem["kind"], "stage": "costing", "message": economics_problem["message"] + (  # the stage by which row_reason finds what a priced row waits on
-            " %s: %s" % (economics_problem["error"]["code"], economics_problem["error"]["message"]) if economics_problem.get("error") else "")},
-            **({"evidence_refs": [economics_problem["ref"]]} if economics_problem.get("ref") else {}), **({"request": economics_problem["request"]} if economics_problem.get("request") else {})))
+            economics_problem = {"decision": "needs_evidence" if missing else "error", "message": catalog_problem}
+            issues.append({"kind": "missing_evidence" if missing else "read_error", "stage": "costing", "message": catalog_problem,  # the stage by which row_reason finds what a priced row waits on
+                           **({"evidence_refs": list(catalog_refs)} if catalog_refs else {}), "request": ECONOMICS_INPUT})
     rows = []  # (row id, bucket, resource or None, extra details, problem for a missing row)
     for bucket in buckets:
         r, problem = reduced.get(bucket), None
@@ -1163,20 +1001,13 @@ def run(args):
         resource, extra = None, {}
         if pricing_mode == "technical_only":
             problem = ("needs_evidence", "No economics were requested (technical_only); the savings checks cannot run.", ECONOMICS_INPUT)
-        elif economics_problem and (pricing_mode == "public_prices" or any(holds(bucket, name) for name in economics_problem.get("classes", CE_PATTERNS))):
-            problem = (economics_problem["decision"], economics_problem["message"], economics_problem.get("request"))
+        elif economics_problem:
+            problem = (economics_problem["decision"], economics_problem["message"], ECONOMICS_INPUT)
         elif r is not None and not r["fault"] and bucket in present:
-            s, a = (r["tiers"]["standardGb"], r["tiers"]["standardIaGb"]) if pricing_mode == "public_prices" else (r.get("standardGbBilled", 0), r.get("standardIaGbBilled", 0))
-            if billing and (missing_series := [t for tier, key, t in (("standardGb", "standardGbBilled", "StandardStorage"), ("standardIaGb", "standardIaGbBilled", "StandardIAStorage")) if r["tiers"][tier] > 0 and r.get(key, 0) == 0]):
-                problem = ("needs_evidence", "%s holds %s bytes today but its 7-day billed-size series returned no usable day." % (bucket, " and ".join(missing_series)), dict(METRICS_READ, region=region))
-            elif s + a > 0:
+            s, a = r["tiers"]["standardGb"], r["tiers"]["standardIaGb"]
+            if s + a > 0:
                 try:
-                    if billing:
-                        flat = {name: [{"begin": 0, "end": "Inf", "rate": rates["classes"][name]["rate"] if holds(bucket, name) else 0}] for name in CE_PATTERNS}
-                        resource = dict(modeled_row(s, a, flat, "cost-explorer-effective-rate", "account-and-region effective rate, one flat band per class"),
-                                        sizeBasis="7-day mean of daily CloudWatch BucketSizeBytes", sizeDays=r["sizeDays"], **({"rateNotNeeded": [n for n in CE_PATTERNS if not holds(bucket, n)]} if not all(holds(bucket, n) for n in CE_PATTERNS) else {}))
-                    else:
-                        resource = modeled_row(s, a, dimensions, "public-price-model", "bucket-alone progressive public quote")
+                    resource = modeled_row(s, a, dimensions, "public-price-model", "bucket-alone progressive public quote")
                 except ValueError as fault:
                     problem = ("needs_evidence", "The storage model is undefined for this bucket: %s." % fault, ECONOMICS_INPUT)
             else:
@@ -1184,8 +1015,7 @@ def run(args):
         rows.append((bucket, bucket, resource, extra, problem))
     # 4. the checks and the costing, row by row
     boundary, basis = as_of.replace(hour=0, minute=0, second=0, microsecond=0) + datetime.timedelta(days=EARLY_DAYS), BASIS_BY_MODE.get(pricing_mode)
-    window = {"start": rates["window"]["Start"] + "T00:00:00Z", "end": rates["window"]["End"] + "T00:00:00Z"} if billing and rates and rates.get("classes") else None
-    findings, few_days = [], []
+    findings = []
     for row_id, bucket, resource, extra, problem in rows:
         in_listing, r = True if bucket in listed else False if inventory_complete else None, reduced.get(bucket)
         economic_row, resource = resource, None if problem else resource  # a row with an unusable required amount is kept, and no check or cost reads it
@@ -1221,21 +1051,18 @@ def run(args):
         costs = {"status": "not_calculated"}
         if resource and estimate:
             costs = dict({"status": "calculated", "basis": basis, "estimation_method": "model_estimate", "currency": "USD"},
-                         **({"source_period": window or {"start": resource.get("start_date"), "end": resource.get("end_date")}} if billing or (supplied and resource.get("start_date")) else {}),
+                         **({"source_period": {"start": resource.get("start_date"), "end": resource.get("end_date")}} if supplied and resource.get("start_date") else {}),
                          current_annual=resource["annualCost"], target_annual=resource["annualCost"] - estimate["netSavings"], annual_savings=estimate["netSavings"],
                          one_time_cost=estimate["transitionCharge"], first_year_savings=estimate["firstYearNetSavings"])
         elif resource:
-            costs = dict({"status": "not_calculated", "basis": basis, "currency": "USD", "current_annual": resource["annualCost"]}, **({"source_period": window} if window else {}))
+            costs = {"status": "not_calculated", "basis": basis, "currency": "USD", "current_annual": resource["annualCost"]}
             extra["nativeCalculation" if pricing_mode == "supplied" else "modeledCalculation"] = {"annualSavings": resource["totalSavings"], "origin": "resource.totalSavings gross fallback; not a net saving"}
         if row_quals:
             finding["qualifications"] = row_quals
-        details = dict({"tier_sizes_gb": dict(r["tiers"], **({k: r[k] for k in ("standardGbBilled", "standardIaGbBilled")} if billing and "standardGbBilled" in r else {}))} if r else {},
-                       **extra, **({"exception": exception} if exception else {}))
-        if billing and r and r.get("sizeDays") and resource and any(0 < r["sizeDays"][k] < 7 for k in r["sizeDays"]):
-            few_days.append("%s (%s)" % (bucket, ", ".join("%s %d" % (k, v) for k, v in r["sizeDays"].items() if v < 7)))
-        refs = [ref for file in ("tagging", "lifecycle", "intelligent-tiering") for ref in reads.get(bucket, {}).get(file, {}).get("refs", [])] + (metrics[bucket]["refs"] if bucket in metrics else []) + catalog_refs + (rates["refs"] if resource and billing else [])
+        details = dict({"tier_sizes_gb": dict(r["tiers"])} if r else {}, **extra, **({"exception": exception} if exception else {}))
+        refs = [ref for file in ("tagging", "lifecycle", "intelligent-tiering") for ref in reads.get(bucket, {}).get(file, {}).get("refs", [])] + (metrics[bucket]["refs"] if bucket in metrics else []) + catalog_refs
         if r or economic_row:
-            calculations[row_id] = dict({"inputs": {"objectCount": r["objectCount"], "archivedObjectCount": r["archivedObjectCount"], "tiers": r["tiers"]}} if r else {}, **({"billed": {k: r[k] for k in ("standardGbBilled", "standardIaGbBilled", "sizeDays")}} if billing and r and "sizeDays" in r else {}),
+            calculations[row_id] = dict({"inputs": {"objectCount": r["objectCount"], "archivedObjectCount": r["archivedObjectCount"], "tiers": r["tiers"]}} if r else {},
                                         **({"economic_row": economic_row} if economic_row else {}), **({"estimate": estimate} if estimate else {}))
             refs.append("evidence/calculations.json#/" + row_id)
         finding.update(costs=costs, evidence_refs=refs, **({"details": details} if details else {}))
@@ -1247,7 +1074,7 @@ def run(args):
         if finding["decision"] == "recommended" and finding["resource"]["id"] in unassessed:
             finding["decision"] = "needs_evidence"
             del finding["recommendation"]
-    issues[:] = [issue for n, issue in enumerate(issues) if issue not in issues[:n]]  # two billing rows of one bucket share its read issues
+    issues[:] = [issue for n, issue in enumerate(issues) if issue not in issues[:n]]  # two economic rows of one bucket share its read issues
     recommended = [f for f in findings if f["decision"] == "recommended"]
     duplicated = sorted({f["resource"]["id"] for f in recommended if sum(g["resource"]["id"] == f["resource"]["id"] for g in recommended) > 1})
     included = [f for f in recommended if f["resource"]["id"] not in duplicated]
@@ -1262,16 +1089,11 @@ def run(args):
     assessment.update(findings=findings, totals=totals, coverage={"inventory_complete": inventory_complete, "discovered_count": len(buckets), "assessed_count": len(buckets) - len(unassessed), "unassessed_ids": unassessed})
     assessment["run"]["status"] = "complete" if not unassessed and inventory_complete and not unchecked else "partial"  # a returned bucket without a Name was not checked
     source = {"public_prices": "AWS public prices for Standard and Standard-IA payload storage only, quoted for each bucket alone at its current size. Current cost is that modeled storage cost, not the bucket's bill. Discounts, requests, retrievals, early deletes, minimum-size and minimum-duration charges and other storage classes are excluded; no existing-monitoring credit and no retrieval or early-delete saving is assumed.",
-              "billing": ("Current cost is an account-and-region effective rate for Standard and for Standard-IA storage (net billed cost divided by billed GB-months over %s to %s, end exclusive), applied to each bucket's 7-day mean CloudWatch size and projected for 12 months at that rate; today's size can differ. It is not that bucket's bill and not CUR-equivalent. The rate averages the pricing bands and discounts across all of the account's storage of that class in the region; a bucket's own band, lifetime, size changes and adjustments are not reconstructed. Payload storage only: requests, retrievals, early deletes, Standard-IA minimum-size and minimum-duration charges and every other storage class are excluded; no retrieval or early-delete saving and no existing-monitoring credit is assumed, so buckets that already hold Intelligent-Tiering objects can have their fees overstated. Visible net amounts do not prove that every payer discount is visible, and the billing view may be pro forma." % (
-                  rates["window"]["Start"], rates["window"]["End"])) if rates and rates.get("classes") else None,
               "supplied": "Current cost and the gross saving were supplied by the caller (%s) and used unchanged; the gross saving is the caller's estimate." % ((supplied or {}).get("source") or "no source stated"),
               "technical_only": "No economics were requested: no saving is quantified and orders 10 to 12 did not run."}[pricing_mode]
     qualifications += [text for text in (
         "Model-based estimate. The future Intelligent-Tiering tier mix is modeled, not measured: storage is assumed to cost %s of the Standard price after the transition, with Standard-IA weighted at %s of Standard. No object access pattern was measured." % (IT_PRICE_FRACTION, SIA_WEIGHT) if pricing_mode != "technical_only" else None,
         source,
-        "Cost Explorer: %d of 31 days returned, %d marked Estimated; %s UnblendedCost fallback groups; per-class usage types, costs and rates are in evidence/economics.json." % (
-            rates["daysReturned"], rates["estimatedDays"], sum(c.get("netFallbackGroups", 0) for c in rates["classes"].values())) if billing and rates and rates.get("classes") and rates.get("daysReturned") is not None else None,
-        "Priced on fewer than 7 billed-size days: %s." % "; ".join(few_days) if few_days else None,
         "Savings are after the lower of two bounds: the monitoring fee (0.0025 USD per 1,000 objects per month) or the loss on objects below 128 KiB, estimated from the average object size. Objects below 128 KiB do not produce the modeled saving." if pricing_mode != "technical_only" else None,
         "First-year savings also subtract a one-time transition charge (0.01 USD per 1,000 objects) for existing objects only; objects that arrive later incur further charges." if pricing_mode != "technical_only" else None,
         "The object count is the latest daily value within 90 days and sizes are the first value returned within 3 days; they need not describe one instant.",

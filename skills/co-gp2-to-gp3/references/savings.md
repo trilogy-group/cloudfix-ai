@@ -1,6 +1,6 @@
 # Savings arithmetic and report fields
 
-Read this at stage 4 of `guided.md`, before calculating any saving. It uses the public prices `gp2Public` and `gp3Public` from `pricing.md` and holds the finder's savings formula, percentage strings and report fields.
+Read this at stage 4 of `guided.md`, before calculating any saving. It uses the public prices `gp2Public` and `gp3Public` from `pricing.md` and holds the finder's savings formula, percentage strings and report fields. The current annual cost is the public-price illustration or a supplied cost; this skill reads no billing data.
 
 The actual source savings calculation is:
 
@@ -12,7 +12,7 @@ item.annualSavings = currentAnnualCost - gp3TargetCost;
 
 Do not subtract the public-price difference directly from a discounted annual cost. `publicAnnualCost` supplies a separate report ratio: when both annual cost inputs are positive finite numbers, `Math.min(annualCost / publicAnnualCost, 1)`; otherwise `1`. **Do not apply this ratio a second time** to the target cost. Do not repeat the code comment about RIs/Savings Plans as a claim that they cover EBS.
 
-Keep supplied annual costs unchanged. If billed annual cost is unavailable, identify that gap and apply the billing-failure rule in `billing.md`; do not populate a billed estimate. The fallback to AWS list prices then prices the whole run, labelled so (see `assessment-guide.md`). A public-price-only illustration may explicitly use `annualCost=publicAnnualCost=gp2Public.finalPrice`; this is a disclosed input substitution by the harness, not a CUR measurement or a new finder rule. Label the resulting estimate accordingly. Do not quietly replace a supplied cost with this illustration.
+Keep supplied annual costs unchanged. The public-price illustration of the default `public_prices` mode uses `annualCost=publicAnnualCost=gp2Public.finalPrice`; this is a disclosed input substitution by the harness, not a measured cost or a new finder rule. Label the resulting estimate accordingly. Do not quietly replace a supplied cost with this illustration.
 
 Preserve full precision until display and validation. Apply the two savings checks from the table in `checks.md`. Annotate non-finite savings as `annual-savings-not-finite` and non-finite annual cost as `annual-cost-not-finite`, as the source does; missing or zero-denominator inputs do not justify a meaningful saving.
 

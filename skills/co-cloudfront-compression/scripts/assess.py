@@ -212,18 +212,6 @@ def self_check(out_dir):
                 problems.append("evidence reference does not resolve: " + reference)
     return problems
 
-LIST_PRICE_CODES = frozenset(("AccessDenied", "AccessDeniedException", "UnauthorizedOperation", "UnauthorizedException", "DataUnavailableException"))
-
-def list_price_fallback(failure):
-    """(allowed, note) under --allow-public-fallback: AWS list prices stand in for a denied read or a billing answer without a usable rate, never for
-    an error a rerun may fix (a throttle, a timeout, an expired session, unusable output) or for a read a replay folder does not hold."""
-    code = (failure.get("error") or {}).get("code")
-    if code:
-        return code in LIST_PRICE_CODES, None if code in LIST_PRICE_CODES else "Billing returned %s, an error that a rerun may fix, so AWS list prices do not stand in: rerun the check." % code
-    if failure.get("unread") or "missing" in failure:
-        return False, None
-    return (True, None) if failure.get("kind") == "missing_evidence" else (False, "Billing returned data the method cannot use, so AWS list prices do not stand in: check the saved response and rerun.")
-
 def display_id(row):
     """The Resource cell of the report tables."""
     return row["id"]
@@ -255,10 +243,8 @@ def report_table(assessment):
         lines.append("Run classification: %s; configuration overrides: %s." % (metadata.get("run_classification"), json.dumps(metadata.get("configuration_overrides"))))
     if recommended:
         if totals.get("basis"):
-            period = next((row["costs"]["source_period"] for row in recommended if row["costs"].get("source_period")), {"start": "?", "end": "?"})
-            caption = {"public_price": "Priced at AWS list price (AWS public prices)", "caller_supplied": "Supplied prices", "resource_billed": "Priced at your billed rate (billed costs)",
-                       "account_effective_rate": "Priced at your billed rate (account and region effective billing rate for %s to %s, end exclusive)" % (period["start"][:10], period["end"][:10])}
-            notes = "".join("; " + note for note in assessment.get("details", {}).get("price_notes") or [])  # what the label alone does not say: a fallback, a default rate
+            caption = {"public_price": "Priced at AWS list price (AWS public prices)", "caller_supplied": "Supplied prices"}
+            notes = "".join("; " + note for note in assessment.get("details", {}).get("price_notes") or [])  # what the label alone does not say, such as a default rate
             lines += ["", caption[totals["basis"]] + notes + "; estimate for the proposed configuration. Currency: %s." % totals["currency"]]
         lines += ["", "| Resource | Region | Proposed change | Current per year | After per year | Savings per year |", "| --- | --- | --- | ---: | ---: | ---: |"]
         lines += ["| %s | %s | %s | %s | %s | %s |" % (display_id(row), row["resource"]["region"], describe_change(row), amount(row["costs"].get("current_annual")),
@@ -288,7 +274,7 @@ def report_table(assessment):
     lines += report_notes(assessment) + [""] + ["- " + text for text in assessment.get("qualifications", [])]
     lines += ["- Run-level %s: %s" % (issue["kind"].replace("_", " "), issue["message"]) for issue in assessment["issues"]
               if issue.get("resource_id") is None and issue["kind"] != "qualification"]
-    lines += report_bullets(assessment) + ["", REPORT_FOOTER, "", "Want to explore more savings with a free [CloudFix](https://cloudfix.com/) account? (It requires a small install: an AWS CloudFormation stack with read-only roles, about 5 minutes.)"]
+    lines += report_bullets(assessment) + ["", REPORT_FOOTER, "", "Want to explore more savings with a free [CloudFix](https://cloudfix.com/) account? (It requires a small install, about 5 minutes: an AWS CloudFormation stack that creates the IAM roles CloudFix uses to read your account and to make changes in it, such as tagging resources and running fixes.)"]
     return "\n".join(lines) + "\n"
 
 def row_reason(row, assessment):
@@ -345,7 +331,7 @@ def main(argv=None):
     for flag, options in (("--account", {"help": "expected 12-digit workload account; the run stops on a mismatch"}),
                           ("--region", {"help": "AWS region of the reads"}),
                           ("--profile", {"help": "AWS CLI profile for the workload reads (default: the credential chain)"}),
-                          (MODE_FLAG, {"choices": PRICING_MODES, "help": "the price basis the user asked for; see SKILL.md"}),
+                          (MODE_FLAG, {"choices": PRICING_MODES, "default": "public_prices", "help": "the price basis the user asked for; see SKILL.md"}),
                           ("--costs", {"help": "supplied-cost JSON file for the supplied mode"}),
                           ("--as-of", {"help": "assessment time of a live run (ISO 8601), for example to repeat a recorded run; default: now. A replay takes the saved time"}),
                           ("--replay", {"metavar": "EVIDENCE_DIR", "help": "run on saved evidence, no AWS call"}),
@@ -356,7 +342,7 @@ def main(argv=None):
         args = parser.parse_args(argv)
     except SystemExit as stop:  # argparse exits 2 on a usage error, which is this script's code for a partial run
         return 1 if stop.code else 0
-    missing = [] if args.replay else [name for name in ("account", "region", MODE_FLAG[2:].replace("-", "_")) if getattr(args, name) is None]
+    missing = [] if args.replay else [name for name in ("account", "region") if getattr(args, name) is None]
     if (os.path.exists(args.out) and (not os.path.isdir(args.out) or os.listdir(args.out))) or missing:
         sys.stderr.write("--out must be a new or empty directory: %s\n" % args.out if not missing else
                          "A live run needs --%s\n" % ", --".join(name.replace("_", "-") for name in missing))
@@ -404,7 +390,7 @@ CACHING_DISABLED_NAME, HISTORY_DAYS, METRIC_BATCH = "Managed-CachingDisabled", 1
 DEFAULT_CONFIGURATION = {"resourceCostThreshold": 0}
 NO_HISTORY = "CloudFix recommendation history is not available to a standalone run."
 CONFIG_REQUIRED, POLICY_REQUIRED = ("CallerReference", "Origins", "DefaultCacheBehavior", "Comment", "Enabled"), ("Id", "LastModifiedTime", "CachePolicyConfig")
-# The finder's CUR query: estimated_savings = ROUND(0.65 * weekly Data Transfer cost / 7 * 365, 2) (finder/AthenaCUR.ts). It then reports 0.
+# The finder's model: estimated_savings = ROUND(0.65 * weekly Data Transfer cost / 7 * 365, 2). It then reports 0.
 MODEL_FACTOR, BYTES_PER_GB = Decimal("0.65"), 1024 ** 3  # AWS bills data transfer per GB of 2^30 bytes
 PRICE_PARAMS = {"ServiceCode": "AmazonCloudFront", "Filters": [{"Type": "TERM_MATCH", "Field": "usagetype", "Value": "US-DataTransfer-Out-Bytes"}], "MaxResults": 2}
 
