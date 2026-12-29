@@ -7,8 +7,8 @@ Every command but guide prints one JSON line. Exit 0: done. Exit 3: in progress,
 # --- shared fix skeleton (identical in every CloudFix fix script) ---
 # Reads these skill definitions from below the end marker: SKILL_ID, FIXER_ID, RESOURCES_KEY, ID_KEY, ALLOWED_READS,
 # ALLOWED_WRITES, STEPS, PLACEHOLDERS, STATES, TERMINAL_STATES, ACT_NOW_STATES, RECOVERY, RETRY_LATER, MAX_FINDING_AGE, CLEANUP_NOTE,
-# RECOVERY_RECORD, PLAN_OPTIONS, APPLY_OPTIONS, and the functions plan_resource, describe_resource, resource_values, HANDLERS (one per
-# state), status_resource, cleanup_resource and next_action.
+# CLEANUP_BY_DATE, RECOVERY_RECORD, PLAN_OPTIONS, APPLY_OPTIONS, and the functions plan_resource, describe_resource, resource_values,
+# HANDLERS (one per state), status_resource, cleanup_resource and next_action.
 # A plan entry may carry `confirm_name` (apply needs it typed back as --confirm-name) and `confirmations` ({option: why}: apply needs
 # each option, one of APPLY_OPTIONS). A step may carry `iam` (the IAM actions of a write), `manual` (a step only a person runs) and `kinds`
 # (the plan lists it only for an entry whose `variant` is one of them; the guide lists every step).
@@ -693,8 +693,7 @@ def plan_markdown(plan, digest, created, path):
                   ", ".join("`%s`" % action for action in plan["unchecked_permissions"]), ""]
     flags = "".join(' --confirm-name "<the name the person typed>"' for entry in active if entry.get("confirm_name"))
     flags += "".join(" --%s" % option.replace("_", "-") for option in sorted({o for entry in active for o in entry.get("confirmations") or {}}))
-    # a retention date matters only to a fixer whose cleanup removes something; its CLEANUP_NOTE says how the date is used
-    retention = " [--keep-snapshot-days N]" if "--keep-snapshot-days" in CLEANUP_NOTE else ""
+    retention = " [--keep-snapshot-days N]" if CLEANUP_BY_DATE else ""
     lines += ["To approve, the person says so in the chat; the agent then runs:", "", "```sh",
               "python3 %s apply --plan %s --approve %s%s%s [--wait MINUTES] --approval-text-file - <<'%s'" % (
                   shell_word(os.path.abspath(__file__)), shell_word(path), digest, flags, retention, END_WORD), "<the person's words, exactly as they wrote them>",
@@ -753,7 +752,8 @@ def applied(args, plan, digest, path):
     if execution is not None and args.keep_snapshot_days is not None:  # the retention date is set once, with the first approval: another value is refused, never dropped
         approval = execution.get("approval") or {}
         until = approval.get("keep_snapshot_until")
-        if until is None or (parse_time(until) - parse_time(approval["recorded_at"])).days != args.keep_snapshot_days:
+        # rounded: an older record took its two times from two clock readings, so they can be a little off a whole number of days
+        if until is None or round((parse_time(until) - parse_time(approval["recorded_at"])) / datetime.timedelta(days=1)) != args.keep_snapshot_days:
             raise Refused("this run was approved %s, and a resumed run keeps that: --keep-snapshot-days %d is not applied. Run apply again %s" % (
                 "with the retention date %s" % until if until else "with no retention date, so cleanup needs its own approval",
                 args.keep_snapshot_days, "with the first value or without the option" if until else "without the option"))
@@ -772,9 +772,10 @@ def applied(args, plan, digest, path):
                 raise Refused("%s needs --%s: %s" % (entry[ID_KEY], option.replace("_", "-"), why))
     ctx = Context(plan, args.profile or plan.get("profile"), execution, path, "apply", vars(args))
     ctx.check_account(digest)
-    moment = iso(now())
+    approved_at = now()  # read once: the retention date counts from the time the record gives for the approval
+    moment = iso(approved_at)
     if execution is None:
-        keep = None if args.keep_snapshot_days is None else iso(now() + datetime.timedelta(days=args.keep_snapshot_days))
+        keep = None if args.keep_snapshot_days is None else iso(approved_at + datetime.timedelta(days=args.keep_snapshot_days))
         ctx.execution = execution = {"plan_id": plan["plan_id"], "plan_sha256": digest, "fixer": FIXER_ID,
                                      "approval": {"text": args.approval_text, "recorded_at": moment, "keep_snapshot_until": keep},
                                      "runs": [], "dry_run": {}, RESOURCES_KEY: {}, "calls": []}
@@ -1010,8 +1011,11 @@ def main(argv=None):
     try:
         if args.replay:
             REPLAY = Replay(read_json(args.replay, "replay evidence")[0])
-        if getattr(args, "keep_snapshot_days", None) is not None and args.keep_snapshot_days < 0:
-            raise UsageError("--keep-snapshot-days must be 0 or more")
+        if getattr(args, "keep_snapshot_days", None) is not None:
+            if not CLEANUP_BY_DATE:
+                raise UsageError("this fixer's cleanup removes nothing, so --keep-snapshot-days has no use here; run apply again without it")
+            if args.keep_snapshot_days < 0:
+                raise UsageError("--keep-snapshot-days must be 0 or more")
         if getattr(args, "approval_text_file", None) is not None:
             args.approval_text = read_words(args.approval_text_file)
         return {"plan": cmd_plan, "apply": cmd_apply, "status": cmd_status, "cleanup": cmd_cleanup}[args.command](args)
@@ -1096,7 +1100,7 @@ PLACEHOLDERS = (("region", "the user's QuickSight identity Region, from the user
 
 def asset_steps():
     steps = []
-    for key, singular, parameter, kind in ASSETS:
+    for _, singular, parameter, kind in ASSETS:
         placeholder = "<%s-id>" % singular.replace(" ", "-")
         steps.append({"id": "read_%s" % kind.lower(), "title": "Read each %s's permissions" % singular,
                       "when": "plan; apply before the first write, before and after each grant, and before the delete",
@@ -1105,7 +1109,7 @@ def asset_steps():
                                "it was deleted since the assessment, so there is nothing to grant. Before the delete, each granted one still shows "
                                "the receiver with the granted actions; otherwise the run stops." % singular,
                       "permission": "`quicksight:Describe%sPermissions`" % kind})
-    for key, singular, parameter, kind in ASSETS:
+    for _, singular, parameter, kind in ASSETS:
         placeholder = "<%s-id>" % singular.replace(" ", "-")
         steps.append({"id": "grant_%s" % kind.lower(), "title": "Grant the receiver each %s" % singular, "when": "apply, after the recovery record is saved",
                       "service": "quicksight", "operation": "Update%sPermissions" % kind,
@@ -1209,6 +1213,7 @@ RECOVERY = {
                 "anything was sent for it, so nothing more was sent.",
                 "Run `status`, then assess and plan again. Grants already made stay; the recovery record lists the permissions before them."),
 }
+CLEANUP_BY_DATE = False  # `cleanup` removes nothing, so a retention date has no use
 CLEANUP_NOTE = ("The recovery record beside `execution.json` keeps the deleted user's record, groups, tags and the assets' permissions "
                 "before the change; there is nothing in AWS to delete, so `cleanup` changes nothing.")
 
@@ -1246,7 +1251,6 @@ def read_tags(ctx, rid):
 
 def read_permissions(ctx, rid, kind, asset):
     """(permissions, None), (None, None) when the asset does not exist, or (None, error)."""
-    parameter = next(p for _, _, p, k in ASSETS if k == kind)
     record = ctx.call("read_%s" % kind.lower(), rid, **{"%s-id" % next(s for _, s, _, k in ASSETS if k == kind).replace(" ", "-"): asset})
     if "error" in record:
         return (None, None) if record["error"]["code"] == "ResourceNotFoundException" else (None, "%s: %s" % (record["error"]["code"], record["error"]["message"]))
@@ -1545,7 +1549,7 @@ def handle_granted(ctx, rid, entry, rec):
             if permissions is not None and not holds(permissions, entry["receiver_arn"], kind):
                 return ctx.move(rid, "stopped", "%s %s no longer shows the receiver's permissions, so the receiver would not own it; the user was "
                                                 "not deleted, the grants already made stay; assess and plan again" % (singular, asset))
-    for key, operation, _, collection, id_field in SEARCHES:  # an asset the plan did not list would lose its owner with the user
+    for key, _, _, collection, id_field in SEARCHES:  # an asset the plan did not list would lose its owner with the user
         found = search(ctx, rid, "search_%s" % key.lower(), "the user's %s" % key, key, collection, id_field)
         if found is None:
             return

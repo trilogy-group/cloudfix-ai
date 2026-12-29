@@ -21,7 +21,7 @@ Use these literal values. Do not invent others.
 | --- | --- |
 | `schema_version` | `1.0` |
 | `skill.id` | `co-cloudfront-compression` |
-| `skill.revision` | The `metadata.version` in the `SKILL.md` frontmatter, currently `0.7.0` |
+| `skill.revision` | The `metadata.version` in the `SKILL.md` frontmatter, currently `0.7.2` |
 | `run.mode` | `local_code` when `scripts/assess.py` produced the result; `guided` on the guided path |
 | `scope.regions` | `["global"]` |
 | `resource.type` | `AWS::CloudFront::Distribution` |
@@ -156,7 +156,7 @@ A `technical_only` run of `scripts/assess.py` over a whole account with five dis
   "schema_version": "1.0",
   "skill": {
     "id": "co-cloudfront-compression",
-    "revision": "0.7.0",
+    "revision": "0.7.2",
     "source_ref": null
   },
   "run": {
@@ -671,11 +671,11 @@ With that sixth row the run is `partial`, `coverage` is `discovered_count: 6`, `
 
 ## Totals
 
-`totals.decision_counts` counts findings by decision. In `public_prices`, `current_annual`, `target_annual` and `annual_savings` add the recommended rows, with `basis:"public_price"`, `estimation_method:"model_estimate"` and `currency`. In a `technical_only` run, set `annual_savings` to null and give `reason_not_totaled`, as in the example; leave out the current and target totals. With no recommended rows the total is null and needs no reason. Only `public_prices` produces a number here, and the native zero is never a total.
+`totals.decision_counts` counts findings by decision. In `public_prices`, `current_annual`, `target_annual` and `annual_savings` add the recommended rows, with `basis:"public_price"`, `estimation_method:"model_estimate"` and `currency`. When the saving of one or more recommended rows is not established, `annual_savings` is null with `reason_not_totaled`; when the known amounts add to more than 0, `known_subtotal` holds their sum: `annual_savings`, `currency`, `basis`, `estimation_method`, `included_count` and `unpriced_ids`. `included_count` counts the recommended rows with a known saving, a measured 0 included; `unpriced_ids` lists every other recommended row, also one that has a `current_annual`. The sum is never called the total. In a `technical_only` run, set `annual_savings` to null and give `reason_not_totaled`, as in the example; leave out the current and target totals. With no recommended rows the total is null and needs no reason. Only `public_prices` produces a number here, and the native zero is never a total.
 
 ## Customer report
 
-Lead with the result. In `public_prices` that is the estimated total. Without a savings total, that is "Savings not established" and how many distributions should enable compression. A complete run that recommends none says "Checked, nothing to recommend" in its place. A returned distribution record without Id or Enabled was not checked: the run is partial. Never lead with, total or headline the 65% illustration.
+Lead with the result. In `public_prices` that is the estimated total or, when `known_subtotal` is present, that amount with how many of the recommended distributions it covers and how many it leaves out. On a partial run, call either amount a subtotal for the assessed scope. Without either, that is "Savings not established" and how many distributions should enable compression. A complete run that recommends none says "Checked, nothing to recommend" in its place. A returned distribution record without Id or Enabled was not checked: the run is partial. Never lead with, total or headline the 65% illustration.
 
 Next, one context line: account, region (`global`), requested scope, distributions discovered, assessed and unassessed, run status, observation time and verification method. Unknown counts stay unknown. Never call a selection an account-wide assessment.
 

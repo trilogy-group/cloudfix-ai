@@ -4,7 +4,7 @@ Read this at stage 1 of `guided.md`, before any AWS read. It holds the complete 
 
 ## Profile and scope
 
-If the harness keeps a local profile file, such as `.claude/skills/_profile.json` in its working directory, read it for an existing AWS profile/region. A profile is optional. User-supplied account, region and tools take precedence. Keep credentials in the customer's existing harness. No data is sent to CloudFix by this skill.
+If the harness keeps a local profile file, such as `.claude/skills/_profile.json` in its working directory, read it for an existing AWS profile/region. A profile is optional. User-supplied account, region and tools take precedence. Keep credentials in the customer's existing harness. No data is sent to CloudFix by this skill, except feedback the user approves.
 
 Confirm the requested account and region from the user's scope and the existing authenticated tool context. Use read-only AWS access for assessment; simulations use only their supplied evidence. Do not expand to other accounts or create resources for a demonstration. Preserve raw responses, timestamps, configuration and price provenance in a local evidence record. Do not record credentials.
 

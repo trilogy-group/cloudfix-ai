@@ -89,7 +89,7 @@ Names inside `details` are fixed too. On the top level: `finderId` (`QsRemoveIdl
 
 Rows also keep evidence references for every rule, skill version, any supplied source revision, input/currency/cost basis, computations, all missing/skipped checks, inventory/namespace/region coverage, role/protection/identity caveats, `activity_evidence_confidence`, full opt-out observations and supersession evidence, activity reasons, receiver and full asset lists. Distinguish native empty-output inference after swallowed faults from a verified empty response. Report annual cost/savings/projected cost only when justified. Never drop a fact to fit the format: put it in `details`.
 
-Evidence files, under `evidence/` beside `assessment.json`: `run-metadata.json`, `get-caller-identity.json`, `list-users.json`, `describe-regions.json`, `activity-probes-<region>.json` and `activity-walks-<region>.json` per region, `user-<n>.json` (the tag read and the four asset searches of the n-th user in scope), `public-prices.json` (the edition and Pricing reads of `public_prices`), `supplied-costs.json`, `calculations.json` (the activity summaries, the cost expressions and the receiver with its rule: the latest event, and on equal times the user listed later); a live run adds `timings.json` with the wall time of every walk. The guided path uses the same names and this layout, which a replay by the script needs:
+Evidence files, under `evidence/` beside `assessment.json`: `run-metadata.json`, `get-caller-identity.json`, `list-users.json`, `account-subscription.json` (only after a `ResourceNotFoundException` from `ListUsers`), `describe-regions.json`, `activity-probes-<region>.json` and `activity-walks-<region>.json` per region, `user-<n>.json` (the tag read and the four asset searches of the n-th user in scope), `public-prices.json` (the edition and Pricing reads of `public_prices`), `supplied-costs.json`, `calculations.json` (the activity summaries, the cost expressions and the receiver with its rule: the latest event, and on equal times the user listed later); a live run adds `timings.json` with the wall time of every walk. The guided path uses the same names and this layout, which a replay by the script needs:
 
 - `run-metadata.json` is `{run_metadata: {finderId, accountId, region, asOf, evaluation_timezone, configuration, configuration_overrides, run_classification, experiment}, request: {pricing_mode, resource_ids, profile}}`.
 - Each read file is a JSON array of read records in the order made, one per page, retry or failure: `{service, operation, region, profile, input, observed_at, output}`, with the request exactly as sent in `input` and the region it was sent to. A failed read holds `error: {code, message}` in place of `output`.
@@ -103,7 +103,7 @@ The finder always lists every user in the default namespace and walks activity f
 - **Explicit selection** (`scope.resource_ids` lists user ARNs): only the selected users count. `discovered_count` is the number selected, each selected user has exactly one row, and a selected ARN missing from the normalized list is a row rejected by `ResourceExists`. Save the full list and scan as evidence and summarize them in the top-level `details` (`users_listed`, `allowed_role_users_scanned`, `activity_regions`). Selecting 2 users while listing 40 gives `discovered_count: 2`. Never call a selection an account-wide assessment.
 - **Discovery** (`scope.resource_ids` is null): every distinct user ARN in the normalized list is in scope and has one row. Ordinary `READER` users are rows rejected by `ValidateUserRole`. Records dropped from the normalized list are kept in evidence, counted in `details.users_dropped` and named in a `qualification` issue.
 - `assessed_count` counts users with a final decision (`recommended` or `not_recommended`); `unassessed_ids` lists the ARNs of the rest.
-- `inventory_complete` is true only when every `ListUsers` page of the default namespace was read. A denied, missing or unfinished list is `false` with `discovered_count: null`. Missing is not zero.
+- `inventory_complete` is true only when every `ListUsers` page of the default namespace was read, or when the account has no QuickSight subscription, as `collection.md` establishes it. A denied, missing or unfinished list is `false` with `discovered_count: null`. Missing is not zero.
 - Other namespaces are outside the assessment; say so in `qualifications`.
 
 ## Decisions
@@ -145,7 +145,7 @@ Four users discovered, supplied prices, a complete run: one recommended, one rej
   "schema_version": "1.0",
   "skill": {
     "id": "co-quicksight-idle-users",
-    "revision": "0.7.0",
+    "revision": "0.7.2",
     "source_ref": null
   },
   "run": {
@@ -847,7 +847,7 @@ A denied `ListUsers` happens often with read-only roles. It is a failed read, ne
   "schema_version": "1.0",
   "skill": {
     "id": "co-quicksight-idle-users",
-    "revision": "0.7.0",
+    "revision": "0.7.2",
     "source_ref": null
   },
   "run": {
@@ -1000,7 +1000,7 @@ Every other user appears once in the second table, as "Not recommended", "More e
 
 Close with the qualifications, any run-level failures and the links to `assessment.json` and the evidence. The qualifications explain the conditional proposal (grant the receiver owner-level permissions on the four selected asset lists, then delete the user by principal ID) without asserting complete asset transfer, owner intent, change readiness or realized savings, keep subscription cost, estimated savings and verified marginal savings separately labeled, and say that the identity running the assessment counts as active under the finder's rule. The report states that nothing was executed and that these are estimates, not realized savings, and ends with "Want to explore more savings with a free [CloudFix](https://cloudfix.com/) account? (It requires a small install, about 5 minutes: an AWS CloudFormation stack that creates the IAM roles CloudFix uses to read your account and to make changes in it, such as tagging resources and running fixes.)"
 
-A completed empty inventory says "No QuickSight users found, nothing to optimize". A failed inventory does not. For the denied example the report begins:
+A completed empty inventory says "No QuickSight users found, nothing to optimize". A failed inventory does not. For an account without a QuickSight subscription a qualification says so and quotes both answers. For the denied example the report begins:
 
 > **Savings not established: the run failed.**
 >

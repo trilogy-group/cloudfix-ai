@@ -4,12 +4,14 @@
 Python 3.9+ standard library and AWS CLI v2. This file is the same in every CloudFix Agent API skill.
 It never calls CloudFix and never changes AWS. Its commands:
 
-  collect  read AWS and the costs file; write private/ (stays here), outbound/ (the exact bodies) and preview.md
+  collect  read AWS, its price list and the costs file; write private/ (stays here), outbound/ (the exact bodies) and preview.md
   approve  record the user's yes for the preview they saw: its destination and the bodies now in outbound/
   check    exit 0 only when a file is, byte for byte, a body the user approved; write those bytes to --copy and print the
            approved URL to post the copy to; run it before each send (it removes that body's earlier answer)
   restore  put the real identifiers back into CloudFix's answers (answers/ -> response-*.json); exit 0 only when every
            approved body has an answer with HTTP 200
+  definition  print what a saved copy of the API definition says about itself and about a finder's answers
+  storage-changes  print each cluster whose storage type was set, and when, from a saved CloudTrail list of ModifyDBCluster events
 
 A body in outbound/ holds no account ID, resource ID, ARN, name, endpoint, tag or free text: part 1 builds it from an
 allowlist, and each identifier becomes an alias such as `db-1`. The Region, configuration values, creation times,
@@ -28,15 +30,17 @@ import tempfile
 from pathlib import Path
 
 API = "https://app.cloudfix.com"
+ROUTE = "/api/v3/agent/finders/%s/assessments"
 CAP, BUDGET, BODY_LIMIT = 10, 120000, 5500000  # resources and datapoints per call; bytes, under the API's 6 MB
 UNMATCHED = "Costs-file keys that matched no resource"  # the preview section that names them
 SHOWN = 5  # of those keys, the ones the summary line names; preview.md names them all
-UTC, DAY = dt.timezone.utc, dt.timedelta(days=1)
+UTC, DAY, GIB = dt.timezone.utc, dt.timedelta(days=1), 1 << 30
 RUN = subprocess.run  # one seam: every AWS CLI call goes through it
 # Every AWS call this file can make. All are reads.
 CALLS = {("sts", "get-caller-identity"), ("rds", "describe-db-instances"), ("rds", "describe-db-clusters"),
          ("rds", "describe-global-clusters"), ("ec2", "describe-volumes"), ("eks", "list-clusters"), ("eks", "describe-cluster"),
-         ("cloudwatch", "get-metric-data")}
+         ("cloudwatch", "get-metric-data"), ("pricing", "get-products")}
+ANSWERS_IN = {"pricing": "us-east-1"}  # the Price List API answers here for every Region
 
 
 class Stop(Exception):
@@ -283,7 +287,8 @@ class Aws:
     def call(self, service, operation, given=None, paginate=True):
         if (service, operation) not in CALLS:
             raise Stop("not an allowed AWS call: %s %s" % (service, operation))
-        command = ["aws", service, operation, "--output", "json", "--no-cli-pager", "--region", self.region]
+        region = ANSWERS_IN.get(service, self.region)
+        command = ["aws", service, operation, "--output", "json", "--no-cli-pager", "--region", region]
         command += ["--profile", self.profile] if self.profile else []
         command += [] if paginate else ["--no-paginate"]
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:  # a file: a long input passes the argument limit
@@ -297,7 +302,7 @@ class Aws:
         finally:
             os.unlink(handle.name)
         self.count += 1
-        saved = {"service": service, "operation": operation, "region": self.region, "input": given or {}}
+        saved = {"service": service, "operation": operation, "region": region, "input": given or {}}
         path = self.evidence / ("%05d-%s-%s.json" % (self.count, service, operation))
         if done.returncode:
             found = re.search(r"An error occurred \((\w+)\)[^:]*: (.*)", done.stderr or "", re.S)
@@ -319,7 +324,7 @@ class Account:
         self.aws, self.now = aws, now
         self.midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
         self.account = aws.call("sts", "get-caller-identity")["Account"]
-        self.cache = {}
+        self.cache, self.prices = {}, {}
 
     def read(self, service, operation, field):
         if (service, operation) not in self.cache:
@@ -423,11 +428,13 @@ def usage_gap(volume, series, midnight):
 
 
 # --- part 3: cost figures --------------------------------------------------------------------------------------------
-# From a costs file of AWS list prices: each figure follows its finder's recipe in references/request.md. A finder whose SPEC has no
-# "total" (EksOptimizeEOLVersion) sends no cost and reads none.
+# At AWS list prices: each figure follows its finder's recipe in references/request.md. An entry of the costs file always wins. Without one, the
+# script works out the cost itself for the finders of PRICES; for the others it is unknown. A finder whose SPEC has no "total"
+# (EksOptimizeEOLVersion) sends no cost and reads none.
 def file_costs(path):
     """A costs file: {finderId: {resourceId: {"totalCost": {...}, "additionalBilling": {...}}}}, or {"rows": [{finderId, resourceId, totalCost,
-    additionalBilling}]}. The same shape as private/costs.json of a run. A resource it does not hold has an unknown cost."""
+    additionalBilling}]}. The same shape as private/costs.json of a run. A resource it does not hold is priced by the script when its finder is in
+    PRICES; else its cost is unknown."""
     try:
         given = json.loads(Path(path).read_text())
         if "rows" in given:
@@ -466,6 +473,84 @@ def cost_of(entry, absent):
     return entry
 
 
+def gp3_storage(account, one, usd):
+    """(arithmetic, annual cost) of one gp3 volume at `usd` per GB-month."""
+    volume, region = one["aws"]["ec2"]["Volumes"][0], account.aws.region
+    zone, outpost, standby = volume.get("AvailabilityZone"), volume.get("OutpostArn"), volume.get("MultiAvailabilityZoneConfiguration")
+    if outpost or standby or not re.fullmatch(re.escape(region) + "[a-z]", zone or ""):  # AWS prices each of these apart from the Region's single-AZ volumes
+        raise Unknown("the gp3 storage price covers single-AZ volumes in the Availability Zones of %s; this volume is in %s%s%s"
+                      % (region, zone or "an unreported zone", ", on an Outpost" if outpost else "", ", with a Multi-AZ standby" if standby else ""))
+    return {"formula": "size_gib x usd x 12", "size_gib": volume["Size"]}, volume["Size"] * usd * 12
+
+
+def log_ingestion(account, one, usd):
+    """(arithmetic, annual cost) of the log exports of one database at `usd` per GB ingested."""
+    (database,), = one["aws"]["rds"].values()  # one record, under DBClusters or DBInstances
+    where = "cluster/%s" % database["DBClusterIdentifier"] if "DBClusterArn" in database else "instance/%s" % database["DBInstanceIdentifier"]
+    ingested = {}
+    for log in database["EnabledCloudwatchLogsExports"]:
+        group = "/aws/rds/%s/%s" % (where, log)
+        try:  # 30 full UTC days, up to a day before the observation day. No datapoint: nothing was ingested. A failed or partial read raises.
+            ingested[group] = sum(account.series("AWS/Logs", "LogGroupName", group, "IncomingBytes", "Sum", 86400, account.midnight - 31 * DAY, account.midnight - DAY)["Values"])
+        except (AwsError, KeyError, TypeError) as error:
+            raise Unknown("the ingested bytes of `%s` could not be read: %s" % (group, error))
+    work = {"formula": "sum of bytes / 1073741824 x usd x 365 / 30", "bytes": ingested}
+    return work, sum(ingested.values()) / GIB * usd * 365 / 30
+
+
+# The one list price each needs: the GetProducts filters beside the Region, and the `usagetype` that picks one of the products they return.
+# "work" is the finder's recipe: it works out the cost of one resource from that price.
+PRICES = {
+    "EbsRetypeGp3ToSt1": {"name": "gp3 storage", "service": "AmazonEC2", "filters": {"productFamily": "Storage", "volumeApiName": "gp3"},
+                          "usagetype": r"VolumeUsage\.gp3", "unit": "GB-Mo", "work": gp3_storage},  # not VolumeUsage.MULTI_AZ_1.gp3, at twice the price
+    "RdsDisableCloudWatchLogExport": {"name": "log ingestion", "service": "AmazonCloudWatch", "filters": {"operation": "PutLogEvents"},
+                                      "usagetype": r"-DataProcessing-Bytes$", "unit": "GB", "work": log_ingestion},  # not us-east-1's older DataProcessing-Bytes, nor another log class
+}
+
+
+def read_price(aws, rule):
+    """One rule of PRICES as {"usd", "unit", "sku", "usagetype"}, in the run's Region. Unknown unless exactly one product matches and it has one
+    flat On-Demand price above 0: a price that is missing or ambiguous is not a price of 0."""
+    what = "the %s price of %s" % (rule["name"], aws.region)
+    filters = [{"Type": "TERM_MATCH", "Field": field, "Value": wanted} for field, wanted in dict(rule["filters"], regionCode=aws.region).items()]
+    try:
+        listed = map(json.loads, aws.call("pricing", "get-products", {"ServiceCode": rule["service"], "Filters": filters})["PriceList"])
+        found = [one for one in listed if re.search(rule["usagetype"], one["product"]["attributes"].get("usagetype", ""))]
+        if len(found) != 1:
+            raise Unknown("%s is not known: %d products of the price list match" % (what, len(found)))
+        product, terms = found[0]["product"], found[0]["terms"]
+        rates = [rate for term in terms["OnDemand"].values() for rate in term["priceDimensions"].values()]
+        usd = [float(rate["pricePerUnit"]["USD"]) for rate in rates if (rate["unit"], rate["beginRange"], rate["endRange"]) == (rule["unit"], "0", "Inf")]
+        price = {"unit": rule["unit"], "sku": product["sku"], "usagetype": product["attributes"]["usagetype"]}
+    except AwsError as error:
+        raise Unknown("%s could not be read: %s" % (what, error))
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise Unknown("%s could not be read: the answer has another form (%s: %s)" % (what, type(error).__name__, error))
+    if len(rates) != 1 or not usd or not 0 < usd[0] < math.inf:
+        raise Unknown("%s is not one flat price in USD per %s" % (what, rule["unit"]))
+    return dict(price, usd=usd[0])
+
+
+def list_price(account, finder):
+    """The finder's price, read once per run: a price that could not be established is not asked for again for the next resource."""
+    if finder not in account.prices:
+        try:
+            account.prices[finder] = read_price(account.aws, PRICES[finder])
+        except Unknown as error:
+            account.prices[finder] = str(error)
+    price = account.prices[finder]
+    if isinstance(price, str):  # why it is unknown
+        raise Unknown(price)
+    return price
+
+
+def worked_out(account, finder, one):
+    """The annual cost of one resource at AWS list prices, with its arithmetic: {"formula", its inputs, the price, "annualCost"}. It stays in private/."""
+    price = list_price(account, finder)
+    work, annual = PRICES[finder]["work"](account, one, price["usd"])
+    return dict(work, **price, annualCost=round(annual, 2))
+
+
 # --- part 4: commands ------------------------------------------------------------------------------------------------
 def short(node):
     """A body for reading: a long list of points is cut to its first 3 and its length. The complete body is the file."""
@@ -492,14 +577,14 @@ def cmd_collect(args):
     for folder in (out, private):  # owner only (0o700 on a directory): the run folder holds the account's real identifiers
         os.chmod(folder, 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
     # new bodies need a new yes, and the answers to the old bodies are not answers to the new ones
-    for stale in list(outbound.glob("*")) + list((out / "answers").glob("*")) + list(out.glob("response-*.json")) + list(private.glob("*.reached")) + [out / "approved.json", out / "manifest.json", out / "preview.md"]:
+    for stale in list(outbound.glob("*")) + list((out / "answers").glob("*")) + list(out.glob("response-*.json")) + list(private.glob("*.reached")) + [out / "approved.json", out / "manifest.json", out / "preview.md", private / "cost-arithmetic.json"]:
         if stale.is_file():
             stale.unlink()
     aliases = Aliases(saved(private, "aliases.json"))
     now = dt.datetime.now(UTC).replace(microsecond=0)
     account = Account(Aws(args.region, args.profile, private / "evidence"), now)
     given = file_costs(args.costs) if args.costs else {}
-    kept, hashes, sent, skipped, lines, outside = {}, {}, 0, [], [], {}
+    kept, worked, hashes, sent, skipped, lines, outside = {}, {}, {}, 0, [], [], {}
     # the file's keys that no resource of their own check has: a key in another form or case, or a misspelled check, matches nothing and must be named
     unknown, elsewhere, unmatched = sorted(set(given) - set(SPEC)), sorted(set(given) & set(SPEC) - set(args.finder)), {}
     costless = ["%s takes no cost, so its %d key%s not looked at" % (finder, len(given[finder]), " is" if len(given[finder]) == 1 else "s are")
@@ -520,11 +605,12 @@ def cmd_collect(args):
         ready, kept[finder], figures = [], {}, given.get(finder, {}) if SPEC[finder]["total"] else {}
         unmatched[finder] = sorted(set(figures) - claimed)
         for one in found:
+            listed = any(key in figures for key in one["keys"])  # an entry of null is an entry too: it holds no figure, and the script does not price it instead
             entries = [entry for entry in map(figures.get, one["keys"]) if entry is not None]
             if any(entry != entries[0] for entry in entries):
                 raise Stop("the --costs file gives %s `%s` different figures under its identifier and its ARN: give one" % (finder, one["id"]))
             entry = entries[0] if entries else None
-            if entry is not None:
+            if listed:
                 kept[finder][one["id"]] = entry  # as the costs file gave it, not this run's reasons
             if not args.costs:
                 absent = "no costs file was given"
@@ -533,7 +619,17 @@ def cmd_collect(args):
                 if unmatched[finder] or unknown:  # a stray key may be meant for it
                     absent += ", and it holds keys that matched no resource: see \"%s\"" % UNMATCHED
             try:
-                cost = cost_of(entry, absent) if SPEC[finder]["total"] else {}
+                if not SPEC[finder]["total"]:
+                    cost = {}
+                elif not listed and finder in PRICES:
+                    try:
+                        figure = worked_out(account, finder, one)
+                    except Unknown as error:
+                        raise Unknown("%s; %s" % (error, absent) if unmatched[finder] or unknown else error)
+                    worked.setdefault(finder, {})[one["id"]] = figure
+                    cost = {"totalCost": {"annualCost": figure["annualCost"]}}
+                else:
+                    cost = cost_of(entry, absent)
                 # the API reads the Aurora figures as covering the last 90 days: a younger cluster has not been I/O-Optimized for all of them
                 if finder == "RdsRetypeAuroraStandard" and parse_time(one["aws"]["rds"]["DBClusters"][0]["ClusterCreateTime"]) >= account.midnight - 91 * DAY:
                     raise Unknown("not I/O-Optimized for all of the last 90 days: the cluster was created 91 days ago or less")
@@ -565,14 +661,19 @@ def cmd_collect(args):
             (outbound / name).write_bytes(data)
             hashes[name] = sha(data)
             sent += len(call)
-            lines += ["## `outbound/%s`" % name, "", "To `POST %s/api/v3/agent/finders/%s/assessments`: %d resources, %d datapoints, %d bytes, SHA-256 `%s`"
-                      % (args.api, finder, len(call), sum(one["points"] for one in call), len(data), hashes[name]), "", "```json", json.dumps(short(body), indent=1), "```", ""]
+            lines += ["## `outbound/%s`" % name, "", "To `POST %s%s`: %d resources, %d datapoints, %d bytes, SHA-256 `%s`"
+                      % (args.api, ROUTE % finder, len(call), sum(one["points"] for one in call), len(data), hashes[name]), "", "```json", json.dumps(short(body), indent=1), "```", ""]
     if dt.datetime.now(UTC).date() != now.date():
         raise Stop("the collection crossed UTC midnight: the API takes only data of its own UTC day. Run collect again.")
     (private / "aliases.json").write_text(json.dumps(aliases.table, indent=1))
     (private / "costs.json").write_text(json.dumps(kept, indent=1))  # a costs file for a later run
+    sources = ["the costs file `%s`" % args.costs] if args.costs else []
+    if worked:
+        (private / "cost-arithmetic.json").write_text(json.dumps(worked, indent=1))
+        sources.append("AWS list prices that the script looked up for each %s resource%s (`private/cost-arithmetic.json`)"
+                       % (ticked(worked, " and "), " without an entry in it" if args.costs else ""))
     (private / "labels.md").write_text("# Alias -> your resource (this file stays on this machine)\n\n" + "\n".join("- `%s` = `%s`" % pair for pair in aliases.pairs()) + "\n")
-    source = "the costs file `%s`" % args.costs if args.costs else "none"
+    priced = ticked([finder for finder in worked if unmatched[finder] or unknown], " and ")
     shown = {"api": args.api, "sha256": dict(sorted(hashes.items()))}  # the bodies now in outbound/: collect removed every earlier one
     shown["preview"] = preview_id(args.api, shown["sha256"])
     regions = sorted({member["DBClusterArn"].split(":")[3] for one in world for member in one.get("GlobalClusterMembers", [])})
@@ -587,7 +688,7 @@ def cmd_collect(args):
             "the ARN of each member cluster, rebuilt from aliases but with its real partition and Region. The Regions they name: %s." % (len(world), ", ".join(regions))]
            if regions else []) + [
             "`private/` holds the AWS answers, the cost figures and the alias table (`private/labels.md`); it never leaves this machine.",
-            "", "Cost figures come from: %s." % source, ""]
+            "", "Cost figures come from: %s." % (" and ".join(sources) or "none"), ""]
     tail = ["## Not sent", ""] + (["- %s `%s`: %s" % one for one in skipped] or ["- nothing"]) + ["", "## Left out of this check", ""] + (
         ["- %s: %d %s%s" % (finder, len(ids), why, ": " + ticked(ids) if show else "") for (finder, why, show), ids in outside.items()] or ["- nothing"])
     misspelled = ["`%s`: no such check" % finder for finder in unknown]
@@ -596,7 +697,8 @@ def cmd_collect(args):
         tail += ["", "## " + UNMATCHED, "", "The figures under these keys are not used. \"No such check\" marks a misspelled check ID: correct that ID; the keys under it were not "
                  "compared with any resource. Keys marked \"not looked at\" were not compared either. Every other key was compared, and no resource of its check "
                  "has it: it is for a resource this check does not assess, or it is not in the form and case that the check's `resourceId` description "
-                 "names. A key meant for a resource under \"Not sent\" must be renamed to a form that its line names.", ""]
+                 "names. A key meant for a resource under \"Not sent\" must be renamed to a form that its line names."
+                 + (" A resource of %s that no key names was priced by the script instead: rename a key that is meant for it, too." % priced if priced else ""), ""]
         tail += ["- " + line for line in misspelled] + ["- %s: %d key%s: %s" % (finder, len(keys), "s"[len(keys) == 1:], ticked(keys))
                                                         for finder, keys in unmatched.items() if keys] + ["- " + line for line in costless] or ["- none"]
         tail += ["- for checks not in this run, not looked at: %s" % ticked(elsewhere)] if elsewhere else []
@@ -652,14 +754,14 @@ def cmd_check(args):
         status = answer.with_suffix(".status")
         if status.is_file() and not nothing_sent(status.read_text().strip()):  # the send writes its status file before curl starts, so an earlier send of this body may have reached CloudFix
             reached_of(args.out, path.name).touch()  # restore must not say that nothing of this body left the machine
-        for earlier in (answer, status, Path(args.out) / answer.name):
+        for earlier in (answer, status, answer.with_suffix(".headers"), Path(args.out) / answer.name):
             if earlier.is_file():
-                earlier.unlink()  # the answer of an earlier send of this body, its status and its restored copy: a send that fails must not leave them in place
+                earlier.unlink()  # the answer of an earlier send of this body, its status, its headers and its restored copy: a send that fails must not leave them in place
     data = path.read_bytes() if path.is_file() else None  # read once: the bytes that are checked are the bytes that are copied
     if not in_outbound or data is None or yes.get("sha256", {}).get(path.name) != sha(data):
         raise Stop("NOT SENT: %s is not a body the user approved. Show preview.md, get a yes, run approve." % path.name)
     Path(args.copy).write_bytes(data)  # the send posts this copy: a body replaced in outbound/ after the check is not what goes
-    print("%s/api/v3/agent/finders/%s/assessments" % (yes["api"], path.name.split("-")[1]))  # the approved destination: the send takes no other
+    print(yes["api"] + ROUTE % path.name.split("-")[1])  # the approved destination: the send takes no other
     return 0
 
 
@@ -728,28 +830,56 @@ def cmd_restore(args):
     return 1 if failed else 0
 
 
+def cmd_definition(args):
+    try:
+        api = json.loads(Path(args.file).read_text(encoding="utf-8"))
+        answers = api["paths"][ROUTE % args.finder]["post"]["responses"]
+        shown = [api["info"]["description"], {code: answer["description"] for code, answer in answers.items()}]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise Stop("%s holds no usable definition of %s (%s: %s)" % (args.file, args.finder, type(error).__name__, error))
+    print(json.dumps(shown, indent=2))
+    return 0
+
+
+def cmd_storage_changes(args):
+    try:
+        for record in json.loads(Path(args.file).read_text(encoding="utf-8"))["Events"]:
+            event = json.loads(record["CloudTrailEvent"])
+            asked = event.get("requestParameters") or {}
+            if event.get("errorCode") is None and asked.get("storageType") is not None:
+                print(asked["dBClusterIdentifier"].lower().split(":")[-1], "storageType set at", event["eventTime"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise Stop("%s holds no usable list of ModifyDBCluster events (%s: %s)" % (args.file, type(error).__name__, error))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    one = sub.add_parser("collect")
+    run = argparse.ArgumentParser(add_help=False)
+    run.add_argument("--out", required=True, help="the run folder")
+    one = sub.add_parser("collect", parents=[run])
     one.add_argument("--finder", action="append", choices=sorted(SPEC), required=True, help="repeat for several checks in one run")
     one.add_argument("--region", required=True)
     one.add_argument("--profile")
-    one.add_argument("--costs", help="a costs file (see file_costs)")
+    one.add_argument("--costs", help="a costs file (see file_costs): its entry for a resource wins over a price that the script looks up")
     one.add_argument("--api", default=API, help="the API base the bodies will go to, when it is not %s: the preview names it" % API)
-    sub.add_parser("approve").add_argument("--preview", required=True, help="the preview ID at the top of the preview.md the user said yes to")
-    sub.add_parser("restore")
-    check = sub.add_parser("check")
+    sub.add_parser("approve", parents=[run]).add_argument("--preview", required=True, help="the preview ID at the top of the preview.md the user said yes to")
+    sub.add_parser("restore", parents=[run])
+    check = sub.add_parser("check", parents=[run])
     check.add_argument("file")
     check.add_argument("--copy", required=True, help="where to write the approved bytes for the send; post this file, not the one in outbound/")
-    for each in sub.choices.values():
-        each.add_argument("--out", required=True, help="the run folder")
+    definition = sub.add_parser("definition")
+    definition.add_argument("file", help="the saved openapi.json")
+    definition.add_argument("--finder", choices=sorted(SPEC), required=True)
+    sub.add_parser("storage-changes").add_argument("file", help="the saved answer of cloudtrail lookup-events")
     try:
         args = parser.parse_args(argv)
     except SystemExit as stop:  # a wrong command line is exit 1, like every failure: exit 2 is "some resources are not sent"
         return 1 if stop.code else 0
     try:
-        return {"collect": cmd_collect, "approve": cmd_approve, "check": cmd_check, "restore": cmd_restore}[args.command](args)
+        return {"collect": cmd_collect, "approve": cmd_approve, "check": cmd_check, "restore": cmd_restore, "definition": cmd_definition,
+                "storage-changes": cmd_storage_changes}[args.command](args)
     except (Stop, AwsError) as error:
         print(str(error), file=sys.stderr)
         return 1

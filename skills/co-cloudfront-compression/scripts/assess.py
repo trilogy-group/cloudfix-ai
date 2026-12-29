@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import traceback
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -102,6 +103,7 @@ class Evidence:
 
     def __init__(self, directory, replay):
         self.directory, self.replay, self.files, self.on_disk = directory, replay, {}, set()
+        self.lock = threading.RLock()  # over files, used, on_disk and the files on disk: a skill may read from several threads. Never held during an AWS call
         Evidence.live = None if replay else self
         if replay:
             try:
@@ -116,26 +118,30 @@ class Evidence:
     def read(self, file, service, operation, params, region, profile=None):
         """Returns (record, index) or (None, request) when replay holds no such record."""
         if self.replay:
-            records = self.files.get(file, [])
-            if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
-                raise InputError("evidence/%s.json must be a list of read records" % file)
-            matches = [index for index, record in enumerate(records) if not self.used[file][index] and (record.get("service"), record.get("operation"), record.get("region"), record.get("input")) == (service, operation, region, params)]  # another region's or service's answer is not this read's answer
-            for index in matches:
-                fault = records[index].get("error")
-                if not (isinstance(fault, dict) and isinstance(fault.get("code"), str) and isinstance(fault.get("message"), str)) if "error" in records[index] else not isinstance(records[index].get("output"), dict):
-                    raise InputError("evidence/%s.json#/%d holds neither an output object nor an error with a code and a message" % (file, index))  # never read as an empty answer
-                self.used[file][index] = True
-            if any("error" not in records[index] for index in matches[:-1]):  # only failed attempts may precede the assessed one
-                raise InputError("evidence/%s.json holds more than one answer to the same %s request" % (file, operation))
-            if matches:  # a retried read keeps its failed attempts (guided.md); the last attempt is the one assessed
-                return records[matches[-1]], matches[-1]
-            return None, {"kind": "aws_read", "name": operation, "service": service, "region": region, "parameters": params}
-        for name in [name for name in self.files if name not in self.on_disk]:  # what the run recorded itself, such as a snapshot, is on disk before the next call
+            with self.lock:
+                records = self.files.get(file, [])
+                if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
+                    raise InputError("evidence/%s.json must be a list of read records" % file)
+                matches = [index for index, record in enumerate(records) if not self.used[file][index] and (record.get("service"), record.get("operation"), record.get("region"), record.get("input")) == (service, operation, region, params)]  # another region's or service's answer is not this read's answer
+                for index in matches:
+                    fault = records[index].get("error")
+                    if not (isinstance(fault, dict) and isinstance(fault.get("code"), str) and isinstance(fault.get("message"), str)) if "error" in records[index] else not isinstance(records[index].get("output"), dict):
+                        raise InputError("evidence/%s.json#/%d holds neither an output object nor an error with a code and a message" % (file, index))  # never read as an empty answer
+                    self.used[file][index] = True
+                if any("error" not in records[index] for index in matches[:-1]):  # only failed attempts may precede the assessed one
+                    raise InputError("evidence/%s.json holds more than one answer to the same %s request" % (file, operation))
+                if matches:  # a retried read keeps its failed attempts (guided.md); the last attempt is the one assessed
+                    return records[matches[-1]], matches[-1]
+                return None, {"kind": "aws_read", "name": operation, "service": service, "region": region, "parameters": params}
+        # No lock here: a caller has paced this call already, so it must not wait for another thread's write. list() because another thread may add a file.
+        for name in [name for name in list(self.files) if name not in self.on_disk]:  # what the run recorded itself, such as a snapshot, is on disk before the next call
             self.write(name)
         record = aws(service, operation, params, region, profile)
-        self.files.setdefault(file, []).append(record)
-        self.write(file)  # ponytail: rewrites the whole file per read; append-only JSON lines if a file ever grows large enough to matter
-        return record, next(index for index, saved in enumerate(self.files[file]) if saved is record)  # its own position: a concurrent read may have appended after it
+        with self.lock:
+            records = self.files.setdefault(file, [])
+            records.append(record)
+            self.write(file)  # ponytail: rewrites the whole file per read; append-only JSON lines if a file ever grows large enough to matter
+            return record, len(records) - 1
 
     def pages(self, file, service, operation, params, region, profile=None, token="NextToken"):
         """Every page of one request: (records, failure) with failure {"error", "ref"}, {"missing": request} or None."""
@@ -161,14 +167,14 @@ class Evidence:
 
     def write(self, name):
         """One evidence file, replaced whole: a run that is stopped leaves complete files, never half of one."""
-        os.makedirs(self.directory, exist_ok=True)
-        document = self.files[name]
-        text = json.dumps(list(document) if isinstance(document, list) else document, indent=1)
-        part = os.path.join(self.directory, "%s.%d-%x.part" % (name, os.getpid(), id(text)))  # its own name, also beside another thread's write
-        with open(part, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.replace(part, os.path.join(self.directory, name + ".json"))
-        self.on_disk.add(name)
+        with self.lock:
+            os.makedirs(self.directory, exist_ok=True)
+            text = json.dumps(self.files[name], indent=1)
+            part = os.path.join(self.directory, "%s.%d.part" % (name, os.getpid()))
+            with open(part, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(part, os.path.join(self.directory, name + ".json"))
+            self.on_disk.add(name)
 
     def save(self):
         for name in list(self.files):
@@ -576,6 +582,10 @@ def estimate(bytes_downloaded, price):
                               "current_annual": "ROUND(bytesDownloaded / 2^30 * pricePerGb / 7 * 365, 2)", "annual_savings": "ROUND(0.65 * bytesDownloaded / 2^30 * pricePerGb / 7 * 365, 2)"}
 
 def report_headline(assessment, recommended):
+    known = assessment["totals"].get("known_subtotal")
+    if known:  # some recommended rows have an amount: lead with their sum, and say how many it leaves out
+        return "**Estimated savings%s: %s/year for %d of the %d distributions where compression is recommended. Not established for the other %d, so this is not the full total.**" % (
+            " (subtotal for the assessed scope)" if assessment["run"]["status"] == "partial" else "", money(known["annual_savings"]), known["included_count"], len(recommended), len(known["unpriced_ids"]))
     discovered, lead = assessment["coverage"]["discovered_count"], "Savings not established" if recommended or assessment["run"]["status"] != "complete" else "Checked, nothing to recommend"
     return "**%s. Compression is recommended for %d of %s distributions.**" % (lead, len(recommended), "unknown" if discovered is None else discovered)  # a complete run decided every distribution
 
@@ -941,13 +951,18 @@ def run(args):
     assessment["run"]["status"] = "complete" if not unassessed and not unchecked else "partial"  # a returned record that could not be read was not checked
     recommended = [row for row in findings if row["decision"] == "recommended"]
     unestablished = [row["id"] for row in recommended if row["costs"].get("annual_savings") is None]
+    priced_rows = [row for row in recommended if row["id"] not in unestablished]
+    labels = {"basis": "public_price", "estimation_method": "model_estimate", "currency": "USD"}
+    add = lambda field: float(sum(Decimal(repr(row["costs"][field])) for row in priced_rows))
     if public and recommended and not unestablished:  # every recommended row is priced; the total adds them
-        assessment["totals"].update(basis="public_price", estimation_method="model_estimate", currency="USD",
-                                    **{field: float(sum(Decimal(repr(row["costs"][field])) for row in recommended)) for field in ("current_annual", "target_annual", "annual_savings")})
+        assessment["totals"].update(labels, **{field: add(field) for field in ("current_annual", "target_annual", "annual_savings")})
         del assessment["totals"]["reason_not_totaled"]
     elif public:  # an unknown row amount makes the total unknown
         assessment["totals"]["reason_not_totaled"] = ("No distribution is recommended with an estimate." if not recommended else
                                                       "The saving is not established for %s (see its qualification), so no total is stated." % ", ".join(unestablished))
+        known = add("annual_savings")
+        if known > 0:  # the amounts that are known, never called the total
+            assessment["totals"]["known_subtotal"] = {"annual_savings": known, **labels, "included_count": len(priced_rows), "unpriced_ids": unestablished}
     if supplied is not None:
         included = [row for row in findings if row["decision"] == "recommended" and row["details"].get("historical_cur_illustration")]
         def total(field):  # null when no row is included or an included amount is unknown: neither is a total of 0

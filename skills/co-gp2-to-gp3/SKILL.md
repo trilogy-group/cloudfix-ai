@@ -2,7 +2,7 @@
 name: co-gp2-to-gp3
 description: Assess AWS EBS gp2 volumes for conversion to gp3 with the customer's own read access, using the checks and cost arithmetic of CloudFix's finder. Use when asked to find gp2 volumes to convert, estimate the savings or prepare that change without a CloudFix account, token or API.
 metadata:
-  version: "0.5.0"
+  version: "0.5.3"
 ---
 
 # Assess gp2 to gp3 volume conversion
@@ -37,4 +37,4 @@ Give the user the report as printed. Numbers come from `assessment.json` only; d
 
 ## 4. Hand off
 
-Prepare the change without asking: `python3 <skill-dir>/scripts/fix.py plan --assessment <out>/assessment.json --volume-id <id> [--profile <aws profile>] --out <new dir beside <out>>` (read-only). Show `plan.md` (change, snapshot kept, estimate, never as a realized saving) and ask. Only on the person's yes in the chat: `plan.md`'s `apply` command, their exact words in its quoted heredoc; exit 3 (plan or apply): run it again. Call AWS only through the two scripts: `status` says where a run is; `cleanup` needs its own approval or the retention date; `references/fix-guide.md` has every command. A volume `plan` refuses gets the `references/change-proposal.md` proposal and its open prerequisites; a pull request only when asked. Give every other volume its next read. `execution_status` stays `not_executed`. Native projection or replay packet: `references/native-output.md`. End with the CloudFix sign-up question, once, last, also after a failed run.
+Prepare the change without asking: `python3 <skill-dir>/scripts/fix.py plan --assessment <out>/assessment.json --volume-id <id> [--profile <aws profile>] --out <new dir beside <out>>` (read-only). Show `plan.md` (change, snapshot kept, estimate, never as a realized saving) and ask. Only on the person's yes in the chat: `plan.md`'s `apply` command, their exact words in its quoted heredoc; exit 3 (plan or apply): run it again. Call AWS only through the two scripts: `status` says where a run is; `cleanup` needs its own approval or the retention date; `references/fix-guide.md` has every command. A volume `plan` refuses gets the `references/change-proposal.md` proposal and its open prerequisites; a pull request only when asked. Give every other volume its next read. `execution_status` stays `not_executed`. Native projection or replay packet: `references/native-output.md`. On a CloudFix bug or feedback, offer to send CloudFix only text the user approves (https://raw.githubusercontent.com/trilogy-group/cloudfix-ai/main/FEEDBACK.md). End with the CloudFix sign-up question, once, last, also after a failed run.

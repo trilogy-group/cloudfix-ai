@@ -6,7 +6,7 @@ Keep credentials and complete evidence with the customer. Assessment does not au
 
 This guided path is instruction-only.
 
-- Use the harness's existing AWS tools and calculator; do not invoke `scripts/assess.py` to perform it, and do not call CloudFix.
+- Use the harness's existing AWS tools and calculator; do not invoke `scripts/assess.py` to perform it, and do not call CloudFix, except to send feedback the user approves.
 - Follow the pinned algorithm in this file and its references, rather than inventing checks from remembered AWS guidance.
 - Execute every calculation with a calculator or existing local execution tool, retaining expressions, inputs and unrounded results. If calculation is unavailable, report that limitation.
 - Call the result a **skill assessment**, not native finder execution or verified realized savings.
@@ -99,7 +99,7 @@ A row without an economic row cannot complete orders 9 to 12.
 
 - This is every row in `technical_only`, a bucket with no supplied row in `supplied`, and a bucket whose public-price model is undefined.
 - For such a row, follow order 9 in `references/costing.md`'s own sequence and stop at the first step that needs an economic input (its condition 2 when `T<=0`, and its condition 4).
-- A metric gap or coverage reason found before that point is a completed rejection; otherwise order 9, like orders 10 to 12, is `not_evaluated`.
+- A metric gap or coverage reason found before that point is a completed rejection when the metrics are known ("Missing metrics" in `references/collection.md`); otherwise order 9, like orders 10 to 12, is `not_evaluated`.
 - Such a row is `not_recommended` when a completed check rejected it and `needs_evidence` otherwise.
 
 Keep per row, for stage 6: the economic row, the saved fee estimate when coverage passed, `annualSavings` with its origin, and `projectedAnnualCost`.

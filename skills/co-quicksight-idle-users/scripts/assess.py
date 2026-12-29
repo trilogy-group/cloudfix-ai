@@ -102,6 +102,7 @@ class Evidence:
 
     def __init__(self, directory, replay):
         self.directory, self.replay, self.files, self.on_disk = directory, replay, {}, set()
+        self.lock = threading.RLock()  # over files, used, on_disk and the files on disk: a skill may read from several threads. Never held during an AWS call
         Evidence.live = None if replay else self
         if replay:
             try:
@@ -116,26 +117,30 @@ class Evidence:
     def read(self, file, service, operation, params, region, profile=None):
         """Returns (record, index) or (None, request) when replay holds no such record."""
         if self.replay:
-            records = self.files.get(file, [])
-            if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
-                raise InputError("evidence/%s.json must be a list of read records" % file)
-            matches = [index for index, record in enumerate(records) if not self.used[file][index] and (record.get("service"), record.get("operation"), record.get("region"), record.get("input")) == (service, operation, region, params)]  # another region's or service's answer is not this read's answer
-            for index in matches:
-                fault = records[index].get("error")
-                if not (isinstance(fault, dict) and isinstance(fault.get("code"), str) and isinstance(fault.get("message"), str)) if "error" in records[index] else not isinstance(records[index].get("output"), dict):
-                    raise InputError("evidence/%s.json#/%d holds neither an output object nor an error with a code and a message" % (file, index))  # never read as an empty answer
-                self.used[file][index] = True
-            if any("error" not in records[index] for index in matches[:-1]):  # only failed attempts may precede the assessed one
-                raise InputError("evidence/%s.json holds more than one answer to the same %s request" % (file, operation))
-            if matches:  # a retried read keeps its failed attempts (guided.md); the last attempt is the one assessed
-                return records[matches[-1]], matches[-1]
-            return None, {"kind": "aws_read", "name": operation, "service": service, "region": region, "parameters": params}
-        for name in [name for name in self.files if name not in self.on_disk]:  # what the run recorded itself, such as a snapshot, is on disk before the next call
+            with self.lock:
+                records = self.files.get(file, [])
+                if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
+                    raise InputError("evidence/%s.json must be a list of read records" % file)
+                matches = [index for index, record in enumerate(records) if not self.used[file][index] and (record.get("service"), record.get("operation"), record.get("region"), record.get("input")) == (service, operation, region, params)]  # another region's or service's answer is not this read's answer
+                for index in matches:
+                    fault = records[index].get("error")
+                    if not (isinstance(fault, dict) and isinstance(fault.get("code"), str) and isinstance(fault.get("message"), str)) if "error" in records[index] else not isinstance(records[index].get("output"), dict):
+                        raise InputError("evidence/%s.json#/%d holds neither an output object nor an error with a code and a message" % (file, index))  # never read as an empty answer
+                    self.used[file][index] = True
+                if any("error" not in records[index] for index in matches[:-1]):  # only failed attempts may precede the assessed one
+                    raise InputError("evidence/%s.json holds more than one answer to the same %s request" % (file, operation))
+                if matches:  # a retried read keeps its failed attempts (guided.md); the last attempt is the one assessed
+                    return records[matches[-1]], matches[-1]
+                return None, {"kind": "aws_read", "name": operation, "service": service, "region": region, "parameters": params}
+        # No lock here: a caller has paced this call already, so it must not wait for another thread's write. list() because another thread may add a file.
+        for name in [name for name in list(self.files) if name not in self.on_disk]:  # what the run recorded itself, such as a snapshot, is on disk before the next call
             self.write(name)
         record = aws(service, operation, params, region, profile)
-        self.files.setdefault(file, []).append(record)
-        self.write(file)  # ponytail: rewrites the whole file per read; append-only JSON lines if a file ever grows large enough to matter
-        return record, next(index for index, saved in enumerate(self.files[file]) if saved is record)  # its own position: a concurrent read may have appended after it
+        with self.lock:
+            records = self.files.setdefault(file, [])
+            records.append(record)
+            self.write(file)  # ponytail: rewrites the whole file per read; append-only JSON lines if a file ever grows large enough to matter
+            return record, len(records) - 1
 
     def pages(self, file, service, operation, params, region, profile=None, token="NextToken"):
         """Every page of one request: (records, failure) with failure {"error", "ref"}, {"missing": request} or None."""
@@ -161,14 +166,14 @@ class Evidence:
 
     def write(self, name):
         """One evidence file, replaced whole: a run that is stopped leaves complete files, never half of one."""
-        os.makedirs(self.directory, exist_ok=True)
-        document = self.files[name]
-        text = json.dumps(list(document) if isinstance(document, list) else document, indent=1)
-        part = os.path.join(self.directory, "%s.%d-%x.part" % (name, os.getpid(), id(text)))  # its own name, also beside another thread's write
-        with open(part, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.replace(part, os.path.join(self.directory, name + ".json"))
-        self.on_disk.add(name)
+        with self.lock:
+            os.makedirs(self.directory, exist_ok=True)
+            text = json.dumps(self.files[name], indent=1)
+            part = os.path.join(self.directory, "%s.%d.part" % (name, os.getpid()))
+            with open(part, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(part, os.path.join(self.directory, name + ".json"))
+            self.on_disk.add(name)
 
     def save(self):
         for name in list(self.files):
@@ -411,6 +416,10 @@ ASSET_SEARCHES = (("analyses", "SearchAnalyses", "QUICKSIGHT_USER", "AnalysisSum
                   ("dataSets", "SearchDataSets", "DIRECT_QUICKSIGHT_SOLE_OWNER", "DataSetSummaries", "DataSetId"),
                   ("dataSources", "SearchDataSources", "DIRECT_QUICKSIGHT_SOLE_OWNER", "DataSourceSummaries", "DataSourceId"))
 
+# QuickSight's refusal of a user read sent to a region other than the account's identity region. The text is no API contract: no match proves nothing.
+IDENTITY_REGION = re.compile(r"your identity region is ([a-z]{2}(?:-[a-z]+)+-\d+)")
+WRONG_REGION = "No permission is missing: QuickSight lists an account's users only in its identity region."
+
 def add_skill_arguments(parser):
     parser.add_argument("--user-arn", action="append", help="assess this QuickSight user ARN (repeatable); default: every user in the default namespace")
     parser.add_argument("--days-for-idle-user", type=int, help="idle window in days, 15 to 90; default 30")
@@ -470,8 +479,6 @@ def lookup(evidence, pacer, file, params, region, profile):
     for delay in RETRY_DELAYS + (None,):
         evidence.replay or pacer.wait()
         record, position = evidence.read(file, "cloudtrail", "LookupEvents", params, region, profile)
-        if not evidence.replay and record is not None:  # the slices of one walk read at the same time, so the record's place is looked up, not counted
-            position = next((index for index, saved in enumerate(getattr(evidence, "files", {}).get(file) or []) if saved is record), position)
         if evidence.replay or delay is None or (record.get("error") or {}).get("code") not in THROTTLED:  # a replay's read already returns the last attempt
             return record, position
         pacer.sleep(delay)
@@ -683,6 +690,27 @@ def read_user_assets(evidence, file, user, account, region, profile):
             out["assets"][key] = [item[id_field] for item in items if item.get(id_field) is not None and (key != "analyses" or item.get("Status") != "DELETED")]
     return out
 
+def account_info(record, field):
+    """AccountInfo.<field> of a DescribeAccountSubscription answer, or None when it is not a non-empty string."""
+    info = record["output"].get("AccountInfo")
+    value = info.get(field) if isinstance(info, dict) else None
+    return value if isinstance(value, str) and value else None
+
+def is_denied(code):
+    """Whether an AWS error code reports a missing permission."""
+    return any(word in code for word in ("AccessDenied", "Unauthorized"))
+
+def subscription_of(record):
+    """collection.md: what DescribeAccountSubscription says after ListUsers found no default namespace. (The status, False for no subscription or None when it does not say, the answer in words)."""
+    if record is None:
+        return None, "it is not in the evidence"
+    if "error" in record:
+        return False if record["error"]["code"] == "ResourceNotFoundException" else None, "%s (%s)" % (record["error"]["code"], record["error"]["message"])
+    status = account_info(record, "AccountSubscriptionStatus")
+    if not status:
+        return None, "no AccountInfo.AccountSubscriptionStatus"
+    return False if status == "UNSUBSCRIBED" else status, "the status " + status
+
 def public_rates(evidence, account, region, kinds, profile):
     """public-pricing.md: the account's edition, then the monthly list rate per subscription kind. Returns (result, failure); failure.kind is read_error, calculation_error or missing_evidence."""
     def read(service, operation, params, where):  # every page: one product per kind is only established once no page is left
@@ -694,9 +722,8 @@ def public_rates(evidence, account, region, kinds, profile):
     records, failure = read("quicksight", "DescribeAccountSubscription", params, region)
     if failure:
         return None, failure
-    info = records[-1][0]["output"].get("AccountInfo")
-    result = {"edition": info.get("Edition") if isinstance(info, dict) else None, "kinds": {}}
-    if not isinstance(result["edition"], str) or not result["edition"]:  # an answer without an edition is a failed read, not an edition that has no rate
+    result = {"edition": account_info(records[-1][0], "Edition"), "kinds": {}}
+    if not result["edition"]:  # an answer without an edition is a failed read, not an edition that has no rate
         return None, {"kind": "calculation_error", "message": "DescribeAccountSubscription returned no AccountInfo.Edition.", "ref": evidence.ref("public-prices", records[-1][1]),
                       "request": {"kind": "aws_read", "name": "DescribeAccountSubscription", "service": "quicksight", "region": region, "parameters": params}}
     if result["edition"] != "ENTERPRISE":  # ponytail: Standard needs the plan (monthly or annual) and ENTERPRISE_AND_Q its own products; neither is readable, so no rate is quoted
@@ -787,7 +814,7 @@ def run(args):
         issue = {"kind": "read_error" if failure and failure.get("error") else "missing_evidence", "stage": stage, "resource_id": None, "message": message}
         if failure and failure.get("error"):
             issue["message"] = "%s returned %s (%s). %s" % (failure.get("operation", "The read"), failure["error"]["code"], failure["error"]["message"], message)
-            issue["evidence_refs"] = [failure["ref"]]
+            issue["evidence_refs"] = [failure["ref"]] + failure.get("further_refs", [])
         if request or (failure or {}).get("missing"):
             issue["request"] = request or failure["missing"]
         issues.append(issue)
@@ -806,6 +833,17 @@ def run(args):
     list_params = {"AwsAccountId": account, "Namespace": "default"}
     records, failure = evidence.pages("list-users", "quicksight", "ListUsers", list_params, region, profile)
     assessment["evidence_refs"] += ["evidence/list-users.json"] if "list-users" in evidence.files else []
+    fault = (failure or {}).get("error", {})
+    code, subscribed, answer = fault.get("code"), None, None
+    no_namespace = code == "ResourceNotFoundException" and len(records) == 1  # on a later page users were already listed: a failed read like any other
+    if no_namespace:  # no subscription at all, or one without a default namespace here
+        described, position = evidence.read("account-subscription", "quicksight", "DescribeAccountSubscription", {"AwsAccountId": account}, region, profile)
+        assessment["evidence_refs"] += ["evidence/account-subscription.json"] if "account-subscription" in evidence.files else []
+        subscribed, answer = subscription_of(described)
+        if subscribed is False:  # both reads say so: an empty inventory, not a failed one
+            records, failure = [], None
+        elif described:  # the issue rests on this answer too
+            failure = dict(failure, further_refs=[evidence.ref("account-subscription", position)])
     if failure:
         decision = "error" if "error" in failure else "needs_evidence"  # a missing page is absent input, not a failed read
         for arn in selection or []:
@@ -813,12 +851,31 @@ def run(args):
                                            "checks": [check(name, "not_evaluated", reason="ListUsers failed or is incomplete.") for name in CHECK_NAMES], "costs": {"status": "not_calculated"}})
         assessment["coverage"].update(discovered_count=len(selection) if selection else None, assessed_count=0, unassessed_ids=list(selection or []))
         assessment["totals"]["decision_counts"][decision] = len(selection or [])
-        code, request = failure.get("error", {}).get("code"), failure.get("missing") or {"kind": "aws_read", "name": "ListUsers", "service": "quicksight", "region": region, "parameters": list_params}
-        if code == "ResourceNotFoundException":  # collection.md: no default namespace here; the role can read, so asking for a permission would be the wrong step
-            access, known = "No permission is missing: AWS answered that it found no QuickSight account or default namespace for this account in %s." % region, "Whether the account has QuickSight users is not established."
-            step = "Next step: confirm that account %s has a QuickSight subscription and that %s is its identity region, then run the assessment in the identity region." % (account, region)
-            request = {"kind": "input", "name": "the identity region of the account's QuickSight subscription, or confirmation that the account has none"}
-        elif code and not any(word in code for word in ("AccessDenied", "Unauthorized")):
+        request = failure.get("missing") or {"kind": "aws_read", "name": "ListUsers", "service": "quicksight", "region": region, "parameters": list_params}
+        refusal = IDENTITY_REGION.search(answer or fault.get("message", ""))  # either read can be refused for its region
+        if refusal:  # the wrong region, not a missing permission
+            home = refusal.group(1)
+            access, known = WRONG_REGION, "The account's identity region is %s, not %s." % (home, region)
+            step = "Next step: run the assessment again with --region %s." % home
+            request = dict(request, region=home)
+        elif subscribed:
+            access = "No missing permission was reported: AWS found no default QuickSight namespace for this account in %s." % region
+            known = "DescribeAccountSubscription reports the status %s for this account, but AWS found no default namespace for it in %s. The cause is not established." % (subscribed, region)
+            if subscribed.endswith("_IN_PROGRESS"):
+                step = "Next step: run the assessment again once that status has settled."
+            else:  # a wrong region is normally refused by name (IDENTITY_REGION), so this one is not called wrong
+                step = "Next step: confirm the account's QuickSight subscription and its identity region, then run the assessment again."
+                request = {"kind": "input", "name": "confirmation of the account's QuickSight subscription and its identity region"}
+        elif no_namespace:
+            access = "AWS found no default QuickSight namespace for this account in %s." % region
+            known = "Whether the account has a QuickSight subscription is not established: DescribeAccountSubscription did not say (%s). This is not an empty account." % answer
+            step = "Next read: quicksight DescribeAccountSubscription in %s (AwsAccountId %s)" % (region, account)
+            if is_denied((described or {}).get("error", {}).get("code", "")):
+                access += " Whether it has a QuickSight subscription can be read once the customer allows quicksight:DescribeAccountSubscription for the role in use."
+                step += ", once the customer allows it for the role in use"
+            step += "."
+            request = dict(request, name="DescribeAccountSubscription", parameters={"AwsAccountId": account})
+        elif code and not is_denied(code):
             access, known = "No missing permission was reported: the read failed with %s." % code, "This is not an empty account."
             step = "Next read: quicksight ListUsers in %s (AwsAccountId %s, Namespace default), or a recorded user list." % (region, account)
         else:
@@ -911,7 +968,7 @@ def run(args):
                            "request": {"kind": "aws_read", "name": "ListUsers", "service": "quicksight", "region": region, "parameters": list_params}})
             halt = True
         elif user is None:
-            checks.append(check("ResourceExists", "fail", {"resourceId": arn}, "The completed user list does not hold this ARN."))
+            checks.append(check("ResourceExists", "fail", {"resourceId": arn}, "The account has no QuickSight subscription, so it has no such user." if subscribed is False else "The completed user list does not hold this ARN."))
         else:
             checks.append(check("ResourceExists", "pass", {"resourceId": arn}))
             checks.append(check("ValidateUserRole", "pass" if user["Role"] in ALLOWED_ROLES else "fail", {"role": user["Role"]},
@@ -1120,7 +1177,11 @@ def run(args):
         totals["reason_not_totaled"] = "No cost was requested (technical_only); the recommended rows carry no amounts."
     assessment.update(findings=findings, totals=totals, coverage={"inventory_complete": not unchecked, "discovered_count": len(scope_ids), "assessed_count": len(findings) - len(unassessed), "unassessed_ids": unassessed})
     assessment["run"]["status"] = "complete" if not unassessed and not unchecked else "partial"  # a dropped duplicate of a listed user is still checked
-    qualifications += ["A completed ListUsers read of the default namespace returned no users."] if not scope_ids else []
+    if subscribed is False:
+        qualifications.append("This account has no QuickSight subscription, so it has no users to assess: ListUsers in %s answered %s (%s) and DescribeAccountSubscription answered %s." % (
+            region, code, fault["message"], answer))
+    elif not scope_ids:
+        qualifications.append("A completed ListUsers read of the default namespace returned no users.")
     qualifications += [
         "Only the default namespace was assessed. No activity identified under the finder's predicates is not proof that deletion is safe.",
         "Framework history was not supplied, so RecommendationFinalized was not evaluated. This is a standalone total, not a native-complete one.",

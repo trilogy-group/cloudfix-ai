@@ -6,7 +6,13 @@ Read this at stage 1 of `guided.md`, before the four Pricing lookups, and use it
 
 Use explicit supplied price records when available, preserving their values and provenance. That substitutes the **pricing retrieval**, not its arithmetic. Otherwise retrieve the applicable regional AWS EBS prices and retain the query, currency, units and date. The source uses monthly storage per GiB, IOPS per IOPS-month and throughput per MiB/s-month.
 
-To reproduce the source lookup, use AWS Pricing `GetProducts`, `ServiceCode=AmazonEC2`, `MaxResults=1`, and `TERM_MATCH` filters. The source adds the AWS Pricing `location` name mapped from the requested region; supply a verified matching location rather than guessing the name. Storage filters are `volumeType=General Purpose`, `volumeApiName=gp2` or `gp3`, and `regionCode=<region>`, with unit `GB-Mo`. gp3 IOPS filters are `volumeApiName=gp3` and `group=EBS IOPS`, with unit `IOPS-Mo`; throughput uses `volumeApiName=gp3` and `group=EBS Throughput`, with unit `GiBps-mo`. The mapped location filter applies to all three.
+To reproduce the source lookup, use AWS Pricing `GetProducts`, `ServiceCode=AmazonEC2`, `MaxResults=1`, and `TERM_MATCH` filters. The source adds the AWS Pricing `location` name mapped from the requested region; supply a verified matching location rather than guessing the name. Storage filters are `volumeType=General Purpose`, `volumeApiName=gp2` or `gp3`, and `regionCode=<region>`, with unit `GB-Mo`. gp3 IOPS filters are `volumeApiName=gp3` and `group=EBS IOPS`, with unit `IOPS-Mo`; throughput uses `volumeApiName=gp3` and `group=EBS Throughput`, with unit `GiBps-mo`. The mapped location filter applies to all three. The three gp3 lookups also filter on `ebsAzConfiguration=single-az`: AWS lists a Multi-AZ product beside each gp3 one, at twice the rate, and a lookup with `MaxResults=1` takes whichever AWS lists first. The finder has this filter on its IOPS and throughput lookups; on gp3 storage it is this skill's own.
+
+Send the `Filters` in this exact order, because `scripts/assess.py --replay` matches a saved request by equality, array order included:
+
+- gp2 storage: `volumeType`, `volumeApiName`, `regionCode`, `location`.
+- gp3 storage: `volumeType`, `volumeApiName`, `ebsAzConfiguration`, `regionCode`, `location`.
+- gp3 IOPS and gp3 throughput: `volumeApiName`, `group`, `ebsAzConfiguration`, `location`.
 
 The original lookup does not paginate these price queries. It takes the first `PriceList` string containing the requested unit, decodes it, and selects the first matching exact-unit USD dimension under `OnDemand`, excluding dimensions whose description contains `(free tier)`. Record the selected SKU/dimension and fallback provenance. This is the source's selection behavior, not a guarantee that an underspecified query always selects the intended price. Do not silently substitute a different selection algorithm and claim exact source parity.
 

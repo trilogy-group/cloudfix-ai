@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import traceback
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -98,6 +99,7 @@ class Evidence:
 
     def __init__(self, directory, replay):
         self.directory, self.replay, self.files, self.on_disk = directory, replay, {}, set()
+        self.lock = threading.RLock()  # over files, used, on_disk and the files on disk: a skill may read from several threads. Never held during an AWS call
         Evidence.live = None if replay else self
         if replay:
             try:
@@ -112,26 +114,30 @@ class Evidence:
     def read(self, file, service, operation, params, region, profile=None):
         """Returns (record, index) or (None, request) when replay holds no such record."""
         if self.replay:
-            records = self.files.get(file, [])
-            if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
-                raise InputError("evidence/%s.json must be a list of read records" % file)
-            matches = [index for index, record in enumerate(records) if not self.used[file][index] and (record.get("service"), record.get("operation"), record.get("region"), record.get("input")) == (service, operation, region, params)]  # another region's or service's answer is not this read's answer
-            for index in matches:
-                fault = records[index].get("error")
-                if not (isinstance(fault, dict) and isinstance(fault.get("code"), str) and isinstance(fault.get("message"), str)) if "error" in records[index] else not isinstance(records[index].get("output"), dict):
-                    raise InputError("evidence/%s.json#/%d holds neither an output object nor an error with a code and a message" % (file, index))  # never read as an empty answer
-                self.used[file][index] = True
-            if any("error" not in records[index] for index in matches[:-1]):  # only failed attempts may precede the assessed one
-                raise InputError("evidence/%s.json holds more than one answer to the same %s request" % (file, operation))
-            if matches:  # a retried read keeps its failed attempts (guided.md); the last attempt is the one assessed
-                return records[matches[-1]], matches[-1]
-            return None, {"kind": "aws_read", "name": operation, "service": service, "region": region, "parameters": params}
-        for name in [name for name in self.files if name not in self.on_disk]:  # what the run recorded itself, such as a snapshot, is on disk before the next call
+            with self.lock:
+                records = self.files.get(file, [])
+                if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
+                    raise InputError("evidence/%s.json must be a list of read records" % file)
+                matches = [index for index, record in enumerate(records) if not self.used[file][index] and (record.get("service"), record.get("operation"), record.get("region"), record.get("input")) == (service, operation, region, params)]  # another region's or service's answer is not this read's answer
+                for index in matches:
+                    fault = records[index].get("error")
+                    if not (isinstance(fault, dict) and isinstance(fault.get("code"), str) and isinstance(fault.get("message"), str)) if "error" in records[index] else not isinstance(records[index].get("output"), dict):
+                        raise InputError("evidence/%s.json#/%d holds neither an output object nor an error with a code and a message" % (file, index))  # never read as an empty answer
+                    self.used[file][index] = True
+                if any("error" not in records[index] for index in matches[:-1]):  # only failed attempts may precede the assessed one
+                    raise InputError("evidence/%s.json holds more than one answer to the same %s request" % (file, operation))
+                if matches:  # a retried read keeps its failed attempts (guided.md); the last attempt is the one assessed
+                    return records[matches[-1]], matches[-1]
+                return None, {"kind": "aws_read", "name": operation, "service": service, "region": region, "parameters": params}
+        # No lock here: a caller has paced this call already, so it must not wait for another thread's write. list() because another thread may add a file.
+        for name in [name for name in list(self.files) if name not in self.on_disk]:  # what the run recorded itself, such as a snapshot, is on disk before the next call
             self.write(name)
         record = aws(service, operation, params, region, profile)
-        self.files.setdefault(file, []).append(record)
-        self.write(file)  # ponytail: rewrites the whole file per read; append-only JSON lines if a file ever grows large enough to matter
-        return record, next(index for index, saved in enumerate(self.files[file]) if saved is record)  # its own position: a concurrent read may have appended after it
+        with self.lock:
+            records = self.files.setdefault(file, [])
+            records.append(record)
+            self.write(file)  # ponytail: rewrites the whole file per read; append-only JSON lines if a file ever grows large enough to matter
+            return record, len(records) - 1
 
     def pages(self, file, service, operation, params, region, profile=None, token="NextToken"):
         """Every page of one request: (records, failure) with failure {"error", "ref"}, {"missing": request} or None."""
@@ -157,14 +163,14 @@ class Evidence:
 
     def write(self, name):
         """One evidence file, replaced whole: a run that is stopped leaves complete files, never half of one."""
-        os.makedirs(self.directory, exist_ok=True)
-        document = self.files[name]
-        text = json.dumps(list(document) if isinstance(document, list) else document, indent=1)
-        part = os.path.join(self.directory, "%s.%d-%x.part" % (name, os.getpid(), id(text)))  # its own name, also beside another thread's write
-        with open(part, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.replace(part, os.path.join(self.directory, name + ".json"))
-        self.on_disk.add(name)
+        with self.lock:
+            os.makedirs(self.directory, exist_ok=True)
+            text = json.dumps(self.files[name], indent=1)
+            part = os.path.join(self.directory, "%s.%d.part" % (name, os.getpid()))
+            with open(part, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(part, os.path.join(self.directory, name + ".json"))
+            self.on_disk.add(name)
 
     def save(self):
         for name in list(self.files):
@@ -392,6 +398,7 @@ DEFAULT_CONFIGURATION, ARCHIVE_FALLBACK = {"volumeAgeThreshold": 7, "minimalSavi
 BASIS_BY_MODE = {"public_prices": "public_price", "supplied": "caller_supplied"}
 METRICS = (("readOps", "VolumeReadOps"), ("writeOps", "VolumeWriteOps"), ("queueLength", "VolumeQueueLength"))
 NO_HISTORY = "CloudFix recommendation history is not available to a standalone run."
+MULTI_AZ_CLI = "2.43.0"  # the first AWS CLI that knows MultiAvailabilityZoneConfiguration; an older one drops it from DescribeVolumes without a word
 PRICING_READ = {"kind": "aws_read", "name": "GetProducts", "service": "pricing", "region": "us-east-1"}
 # Public catalog components per volume type (public-price-model.md): productFamily, group, unit.
 COMPONENTS = {"storage": ("Storage", None, "GB-Mo"), "iops": ("System Operation", "EBS IOPS", "IOPS-Mo"), "throughput": ("Provisioned Throughput", "EBS Throughput", "GiBps-mo"),
@@ -451,6 +458,19 @@ def report_bullets(assessment):
         snapshots = ("Snapshots unknown: the snapshot read failed." if snaps is None else "No snapshots found." if not snaps else "%d existing snapshots, latest %s." % (len(snaps), snaps[0]["startTime"][:10]))
         notes.append("- %s: %s, available, %s days old. %s %s" % (row["id"], d["volume_type"], checks["VolumeAgeXDays"]["value"]["ageDays"], attachment, snapshots))
     return notes
+
+def aws_cli_version():
+    """The version of the AWS CLI this run reads with, such as 2.43.0, or None when it does not say."""
+    try:
+        found = re.match(r"aws-cli/(\S+)", subprocess.run(["aws", "--version"], capture_output=True, text=True).stdout)
+    except OSError:
+        found = None
+    return found.group(1) if found else None
+
+def reports_multi_az(version):
+    """Whether DescribeVolumes output from this AWS CLI version shows that a volume is Multi-AZ; an unknown version does not."""
+    release = lambda text: [int(number) for number in re.findall(r"\d+", text)[:2]]
+    return release(str(version)) >= release(MULTI_AZ_CLI)
 
 def nonnegative(value, name):
     if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value < 0:
@@ -525,10 +545,11 @@ def select_quote(candidates):
 def catalog_rates(records, kind):
     """public-price-model.md step 3: the components of one volume type from its catalog pages. Returns (rates, quotes, problems)."""
     rates, quotes, problems = {}, {}, {}
+    listed = [c for c in dimensions(records) if c["attributes"].get("volumeApiName") == kind
+              and c["attributes"].get("ebsAzConfiguration") in (None, "single-az")]  # gp3 and io2 also list a Multi-AZ product at twice the rate
     for component in COMPONENTS_BY_TYPE[kind]:
         family, group, unit = COMPONENTS[component]
-        quote, problem = select_quote(c for c in dimensions(records) if c["family"] == family and c["unit"] == unit
-                                      and c["attributes"].get("volumeApiName") == kind and (group is None or c["attributes"].get("group") == group))
+        quote, problem = select_quote(c for c in listed if c["family"] == family and c["unit"] == unit and (group is None or c["attributes"].get("group") == group))
         (rates.__setitem__(component, quote["rate"]), quotes.__setitem__(component, quote)) if quote else problems.__setitem__(component, problem)
     return rates, quotes, problems
 
@@ -567,9 +588,10 @@ def collect_metrics(evidence, volume_ids, region, as_of, profile):
         fault, call = None, first // per_call + 1
         absent = bool(failure) and "missing" in failure
         repeat = records[-1][0]["input"] if failure and not absent else params  # the failed page, else the whole read
-        for record, result in ((record, r) for record, _ in records for r in record.get("output", {}).get("MetricDataResults") or []):
-            if result.get("StatusCode") in ("InternalError", "Forbidden") and not fault:
-                fault, repeat = "GetMetricData returned %s for query %s." % (result["StatusCode"], result.get("Id")), record["input"]
+        for record, _ in records:
+            for result in record.get("output", {}).get("MetricDataResults") or []:
+                if result.get("StatusCode") in ("InternalError", "Forbidden") and not fault:
+                    fault, repeat = "GetMetricData returned %s for query %s." % (result["StatusCode"], result.get("Id")), record["input"]
         # The finder's mergePagesBySeries: a series continues on later pages under its Id and Label, but an Id and Label
         # that repeats on one page is several series, so every result under it stays apart, as does one without an Id.
         pages, key = [record.get("output", {}).get("MetricDataResults") or [] for record, _ in records], lambda result: json.dumps([result.get("Id"), result.get("Label")])
@@ -673,7 +695,7 @@ def run(args):
         configuration = dict(DEFAULT_CONFIGURATION, **{key: value for key, value in (("volumeAgeThreshold", args.volume_age_threshold), ("minimalSavings", args.minimal_savings)) if value is not None})
         metadata = {"finderId": FINDER_ID, "skill_revision": None, "accountId": args.account, "region": args.region, "asOf": iso_js(parse_time(args.as_of) if args.as_of else datetime.datetime.now(datetime.timezone.utc)),
                     "evaluation_timezone": "UTC", "configuration": configuration, "configuration_overrides": {key: value for key, value in configuration.items() if value != DEFAULT_CONFIGURATION[key]},
-                    "run_classification": "standard", "experiment": None}
+                    "run_classification": "standard", "experiment": None, "aws_cli_version": aws_cli_version()}
         request = {"pricing_mode": args.pricing_mode, "resource_ids": args.volume_id, "profile": args.profile}
         evidence.files["run-metadata"] = {"run_metadata": metadata, "request": request}
         if (args.pricing_mode == "supplied") != bool(args.costs):  # a costs file is never dropped without a word
@@ -776,7 +798,7 @@ def run(args):
     open_ids = [vid for vid in ids if not early[vid][1]]
     kinds = sorted({volumes[vid][0]["VolumeType"] for vid in open_ids})
     archive = archive_ref = regional = regional_problem = None
-    catalog, catalog_refs, catalog_reads = {}, {}, {}
+    catalog, catalog_refs, catalog_reads, multi_az_kinds = {}, {}, {}, set()
     # metrics for every volume rules 2-4 did not stop (their state is available)
     (metrics, metric_issues), failed_calls = collect_metrics(evidence, open_ids, region, as_of, profile) if open_ids else ({}, {}), set()
     cutoff = as_of - datetime.timedelta(days=threshold)
@@ -796,6 +818,8 @@ def run(args):
             catalog_reads[kind] = (failure or {}).get("missing") or first  # the page still to read, or the read to repeat
             catalog_refs[kind] = [evidence.ref("pricing", position) for _, position in records]
             catalog[kind] = (None, failure) if failure else (archive_quote(records) if kind == "archive" else catalog_rates(records, kind))
+            if not failure and any(c["attributes"].get("ebsAzConfiguration") not in (None, "single-az") for c in dimensions(records)):  # AWS sells this type as Multi-AZ in the region
+                multi_az_kinds.add(kind)
         regional, regional_problem = catalog.pop("archive")
     # rule 6 and the costing
     basis = BASIS_BY_MODE[pricing_mode]
@@ -815,9 +839,10 @@ def run(args):
         kind, size = volume.get("VolumeType"), volume.get("Size")
         details = dict({"volume_type": kind, "size_gib": None if isinstance(size, float) and not math.isfinite(size) else size} if volume else {}, framework_context_complete=False)
         zone = volume.get("AvailabilityZone")  # public-price-model.md step 1: the catalog prices ordinary regional zones only
-        placement = (volume.get("OutpostArn") or not re.fullmatch(re.escape(region) + "[a-z]", zone or "")) and (
-            "needs_evidence", "Public prices cover the regional Availability Zones of %s only; this volume is in %s%s." % (region, zone or "an unreported zone", ", on an Outpost" if volume.get("OutpostArn") else ""),
-            None)
+        standby = volume.get("MultiAvailabilityZoneConfiguration")  # AWS returns it only for a Multi-AZ volume, which costs more than the single-AZ rates read here
+        placement = (volume.get("OutpostArn") or standby or not re.fullmatch(re.escape(region) + "[a-z]", zone or "")) and (
+            "needs_evidence", "Public prices cover single-AZ volumes in the regional Availability Zones of %s only; this volume is in %s%s%s." % (
+                region, zone or "an unreported zone", ", on an Outpost" if volume.get("OutpostArn") else "", ", with a Multi-AZ standby" if standby else ""), None)
         calc, refs, extra_refs, row_quals, problem = {}, [], [], [], None  # problem: (decision, message, request)
         annual_cost = archive_rate = archive_source = result = None
         if volume_id in volumes:
@@ -904,7 +929,8 @@ def run(args):
         else:
             costs = dict({"status": "not_calculated"}, **({"basis": basis, "currency": "USD", "current_annual": annual_cost} if annual_cost is not None else {}))
         rejected = any(approved is False for _, approved, _, _ in rows)
-        tail = {"error": "Not run: a required read failed.", "needs_evidence": "Not run: a required input is missing."}[problem[0]] if problem and not rejected else "Not run after the earlier rejection."
+        tail = {"error": "Not run: a required read failed.", "needs_evidence": "Not run: a required input is missing."}[problem[0]] if problem and not rejected else (
+            "Not run: " + placement[1] if placement and problem is placement else "Not run after the earlier rejection.")  # a rejected row has no issue to carry it
         finding = {"id": volume_id, "resource": {"id": volume_id, "type": RESOURCE_TYPE, "region": region}, "decision": "not_recommended" if rejected else problem[0] if problem else "recommended",
                    "checks": check_rows(rows, tail)}
         if finding["decision"] == "recommended":
@@ -931,17 +957,25 @@ def run(args):
     assessment.update(findings=findings, totals=totals, coverage={"inventory_complete": inventory_complete, "discovered_count": len(ids), "assessed_count": len(findings) - len(unassessed), "unassessed_ids": unassessed})
     assessment["run"]["status"] = "complete" if not unassessed and inventory_complete and not unchecked else "partial"  # a returned volume that could not be read was not checked
     archive_basis = "the finder's %s USD/GB-month fallback rate" % js_number(ARCHIVE_FALLBACK) if (archive or {}).get("source") == "fallback" else "the archive price lookup"
+    gp2 = sum(f["details"]["volume_type"] == "gp2" for f in recommended)
+    cli = metadata.get("aws_cli_version")
+    maybe_multi_az = [] if reports_multi_az(cli) else [f for f in findings if f["details"].get("volume_type") in multi_az_kinds and f["costs"].get("current_annual") is not None]
     qualifications += [text for text in (
         "Model-based estimate: the after cost prices an archived snapshot at the full volume size for twelve months at %s. Volume size does not establish what a snapshot is billed for." % (
             "the regional archive rate" if pricing_mode == "public_prices" else archive_basis),
         "Not priced: existing snapshots, standard-tier residence before archiving, the 90-day archive minimum, retrieval and early-deletion charges, discounts and taxes. One-time costs and first-year savings are unknown.",
         "Current cost is a twelve-month AWS public-price run rate for the current settings, not billed cost." if pricing_mode == "public_prices" else
         "Current costs were supplied by the caller (%s) and used unchanged." % ((supplied or {}).get("source") or "no source stated"),
+        "Multi-AZ volumes could not be ruled out: %s, and a version before %s does not report that a volume is Multi-AZ. The single-AZ rate was used for %d %s volume%s; a Multi-AZ volume may cost twice that. A new run with AWS CLI %s or later settles it." % (
+            "the volumes were read with AWS CLI %s" % cli if cli else "the AWS CLI version that read the volumes is not recorded", MULTI_AZ_CLI, len(maybe_multi_az),
+            " and ".join(sorted({f["details"]["volume_type"] for f in maybe_multi_az})), "" if len(maybe_multi_az) == 1 else "s", MULTI_AZ_CLI) if maybe_multi_az else None,
         "Archive rate: the finder's %s USD/GB-month fallback was used for %s because %s; their savings depend on that rate." % (js_number(ARCHIVE_FALLBACK), ", ".join(fallback_volumes), fallback_cause) if fallback_volumes else None,
         "CloudFix recommendation history was not available, so RecommendationFinalized was not evaluated for any volume. The total covers %d volumes and %s USD assessed without that history." % (
             len(recommended), js_number(float(totals["annual_savings"]))) if recommended else None,
         "Volumes were discovered by status=available; parity with CloudFix billing-based discovery was not checked." if selection is None
         else "Only the selected volumes were assessed; this is not an account-wide inventory and CloudFix's discovery conditions were not checked.",
+        "%d recommended volume%s gp2. Such a volume can be snapshotted and deleted, or converted to gp3 (the co-gp2-to-gp3 check): one or the other. Never add the two savings for one volume." % (
+            gp2, " is" if gp2 == 1 else "s are") if gp2 else None,
         "An available state and missing attachment metrics do not establish owner intent or recovery readiness.",
         "Detachment threshold: %d days (%s); creation age minimum %d days; dates evaluated in UTC." % (threshold, "default" if threshold == DEFAULT_CONFIGURATION["volumeAgeThreshold"] else "configured", MIN_AGE_DAYS)) if text]
     assessment["verification"]["summary"] = ("Recomputed the decision counts and the unrounded totals from the saved rows and opened every evidence reference after writing the files. "

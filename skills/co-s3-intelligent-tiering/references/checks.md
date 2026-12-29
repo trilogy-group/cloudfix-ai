@@ -19,6 +19,8 @@ Initialize each row with `approved=undefined`, `stopProcessing=false`, `annualSa
 | 11 `MinimalSavings` | Savings Threshold | `annualSavings > 50`; `{annualSavings,annualCost,minimalSavings:50,reason}`. | Ordinary |
 | 12 `MaximumSavings` | Savings Threshold | `annualSavings <= annualCost`; `{annualSavings,annualCost,reason}`. | Ordinary |
 
+Order 9 differs from the finder in one point. The finder rejects every row with a metric gap. This skill rejects it only when the metrics are known: a bucket whose metrics `references/collection.md` ("Missing metrics") calls unknown stops at `HasObjectMetrics` as `not_evaluated`, with the same value object. When no earlier check failed, its decision is `needs_evidence`, with an issue whose request is the read that "Missing metrics" names for its case, so the bucket is in `unassessed_ids` and the run is `partial`. An earlier failed check still decides the row: it is `not_recommended`, the unknown metrics add no issue, and the bucket counts as assessed. After an ordinary failure (order 6 or 7) the row still stops at `HasObjectMetrics` as `not_evaluated`; after a fail-fast failure it never reaches order 9. An empty bucket is still a completed rejection.
+
 "Section 5" in this table is `references/costing.md`, which defines the metric-gap reasons, the fee function and both value objects.
 
 The thresholds are the fixed source settings listed in stage 3 of `guided.md`. The constructor supplies `50` explicitly, so generic `MINIMAL_SAVINGS` environment defaults do not override it. No tenant-config setting is consumed by this validator; the finder's billing-based discovery separately uses the tenant `resourceCostThreshold`.

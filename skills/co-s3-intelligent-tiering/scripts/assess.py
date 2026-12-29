@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import traceback
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -100,6 +101,7 @@ class Evidence:
 
     def __init__(self, directory, replay):
         self.directory, self.replay, self.files, self.on_disk = directory, replay, {}, set()
+        self.lock = threading.RLock()  # over files, used, on_disk and the files on disk: a skill may read from several threads. Never held during an AWS call
         Evidence.live = None if replay else self
         if replay:
             try:
@@ -114,26 +116,30 @@ class Evidence:
     def read(self, file, service, operation, params, region, profile=None):
         """Returns (record, index) or (None, request) when replay holds no such record."""
         if self.replay:
-            records = self.files.get(file, [])
-            if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
-                raise InputError("evidence/%s.json must be a list of read records" % file)
-            matches = [index for index, record in enumerate(records) if not self.used[file][index] and (record.get("service"), record.get("operation"), record.get("region"), record.get("input")) == (service, operation, region, params)]  # another region's or service's answer is not this read's answer
-            for index in matches:
-                fault = records[index].get("error")
-                if not (isinstance(fault, dict) and isinstance(fault.get("code"), str) and isinstance(fault.get("message"), str)) if "error" in records[index] else not isinstance(records[index].get("output"), dict):
-                    raise InputError("evidence/%s.json#/%d holds neither an output object nor an error with a code and a message" % (file, index))  # never read as an empty answer
-                self.used[file][index] = True
-            if any("error" not in records[index] for index in matches[:-1]):  # only failed attempts may precede the assessed one
-                raise InputError("evidence/%s.json holds more than one answer to the same %s request" % (file, operation))
-            if matches:  # a retried read keeps its failed attempts (guided.md); the last attempt is the one assessed
-                return records[matches[-1]], matches[-1]
-            return None, {"kind": "aws_read", "name": operation, "service": service, "region": region, "parameters": params}
-        for name in [name for name in self.files if name not in self.on_disk]:  # what the run recorded itself, such as a snapshot, is on disk before the next call
+            with self.lock:
+                records = self.files.get(file, [])
+                if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
+                    raise InputError("evidence/%s.json must be a list of read records" % file)
+                matches = [index for index, record in enumerate(records) if not self.used[file][index] and (record.get("service"), record.get("operation"), record.get("region"), record.get("input")) == (service, operation, region, params)]  # another region's or service's answer is not this read's answer
+                for index in matches:
+                    fault = records[index].get("error")
+                    if not (isinstance(fault, dict) and isinstance(fault.get("code"), str) and isinstance(fault.get("message"), str)) if "error" in records[index] else not isinstance(records[index].get("output"), dict):
+                        raise InputError("evidence/%s.json#/%d holds neither an output object nor an error with a code and a message" % (file, index))  # never read as an empty answer
+                    self.used[file][index] = True
+                if any("error" not in records[index] for index in matches[:-1]):  # only failed attempts may precede the assessed one
+                    raise InputError("evidence/%s.json holds more than one answer to the same %s request" % (file, operation))
+                if matches:  # a retried read keeps its failed attempts (guided.md); the last attempt is the one assessed
+                    return records[matches[-1]], matches[-1]
+                return None, {"kind": "aws_read", "name": operation, "service": service, "region": region, "parameters": params}
+        # No lock here: a caller has paced this call already, so it must not wait for another thread's write. list() because another thread may add a file.
+        for name in [name for name in list(self.files) if name not in self.on_disk]:  # what the run recorded itself, such as a snapshot, is on disk before the next call
             self.write(name)
         record = aws(service, operation, params, region, profile)
-        self.files.setdefault(file, []).append(record)
-        self.write(file)  # ponytail: rewrites the whole file per read; append-only JSON lines if a file ever grows large enough to matter
-        return record, next(index for index, saved in enumerate(self.files[file]) if saved is record)  # its own position: a concurrent read may have appended after it
+        with self.lock:
+            records = self.files.setdefault(file, [])
+            records.append(record)
+            self.write(file)  # ponytail: rewrites the whole file per read; append-only JSON lines if a file ever grows large enough to matter
+            return record, len(records) - 1
 
     def pages(self, file, service, operation, params, region, profile=None, token="NextToken"):
         """Every page of one request: (records, failure) with failure {"error", "ref"}, {"missing": request} or None."""
@@ -159,14 +165,14 @@ class Evidence:
 
     def write(self, name):
         """One evidence file, replaced whole: a run that is stopped leaves complete files, never half of one."""
-        os.makedirs(self.directory, exist_ok=True)
-        document = self.files[name]
-        text = json.dumps(list(document) if isinstance(document, list) else document, indent=1)
-        part = os.path.join(self.directory, "%s.%d-%x.part" % (name, os.getpid(), id(text)))  # its own name, also beside another thread's write
-        with open(part, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.replace(part, os.path.join(self.directory, name + ".json"))
-        self.on_disk.add(name)
+        with self.lock:
+            os.makedirs(self.directory, exist_ok=True)
+            text = json.dumps(self.files[name], indent=1)
+            part = os.path.join(self.directory, "%s.%d.part" % (name, os.getpid()))
+            with open(part, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(part, os.path.join(self.directory, name + ".json"))
+            self.on_disk.add(name)
 
     def save(self):
         for name in list(self.files):
@@ -403,6 +409,7 @@ CURL_CONNECTION_EXITS = (5, 6, 7, 28, 35, 60)  # curl: proxy or host not resolve
 CATALOG_CLASSES = {"standard": ("Standard", "TimedStorage-ByteHrs"), "standardIa": ("Standard - Infrequent Access", "TimedStorage-SIA-ByteHrs")}
 NO_HISTORY = "CloudFix recommendation history was not queried."
 METRICS_READ = {"kind": "aws_read", "name": "GetMetricData", "service": "cloudwatch"}
+STORAGE_TYPES_READ = {"kind": "aws_read", "name": "ListMetrics", "service": "cloudwatch", "parameters": {"Namespace": "AWS/S3", "MetricName": "BucketSizeBytes"}}
 ECONOMICS_INPUT = {"kind": "input", "name": "economics"}
 
 def add_skill_arguments(parser):
@@ -499,17 +506,19 @@ def bucket_reads(evidence, buckets, present, region, profile, workers):
             reads.setdefault(bucket, {})[file] = {"outputs": outputs, "error": error, "missing": missing, "refs": refs}
     return reads
 
+def window_start(group, as_of):
+    """The StartTime of a metric group: midnight UTC of the assessment day, less the group's lookback."""
+    return as_of.replace(hour=0, minute=0, second=0, microsecond=0) - datetime.timedelta(days=LOOKBACK_DAYS[group])
+
 def metric_requests(buckets, as_of):
     """The GetMetricData requests: object counts and sizes; at most 500 queries each, with the id-to-series map of every request."""
-    midnight = as_of.replace(hour=0, minute=0, second=0, microsecond=0)
-    day = datetime.timedelta(days=1)
     sizes = [("BucketSizeBytes", storage_type) for _, types in TIERS for storage_type in types] + [("BucketSizeBytes", t) for t in OVERHEAD_TYPES]
-    groups = [("objects", [("NumberOfObjects", "AllStorageTypes")], midnight - LOOKBACK_DAYS["objects"] * day, as_of), ("sizes", sizes, midnight - LOOKBACK_DAYS["sizes"] * day, as_of)]
+    groups = [("objects", [("NumberOfObjects", "AllStorageTypes")]), ("sizes", sizes)]
     requests = []
-    for group, series, start, end in groups:
+    for group, series in groups:
         queries = [(bucket, metric, storage_type, "bucket_%d_metric_%d" % (b, s)) for b, bucket in enumerate(buckets) for s, (metric, storage_type) in enumerate(series)]
         for chunk in (queries[i:i + QUERY_LIMIT] for i in range(0, len(queries), QUERY_LIMIT)):
-            params = {"StartTime": iso_js(start), "EndTime": iso_js(end), "MetricDataQueries": [
+            params = {"StartTime": iso_js(window_start(group, as_of)), "EndTime": iso_js(as_of), "MetricDataQueries": [
                 {"Id": query_id, "MetricStat": {"Metric": {"Namespace": "AWS/S3", "MetricName": metric, "Dimensions": [{"Name": "BucketName", "Value": bucket}, {"Name": "StorageType", "Value": storage_type}]},
                                                 "Stat": "Average", "Period": 86400}} for bucket, metric, storage_type, query_id in chunk]}
             requests.append((group, params, {query_id: (bucket, metric, storage_type) for bucket, metric, storage_type, query_id in chunk}))
@@ -567,7 +576,50 @@ def reduce_metrics(holder):
     points = sorted(zip(count["timestamps"], [v if isinstance(v, (int, float)) else 0 for v in count["values"]])) if count else []
     tiers = {tier: float(to_fixed(sum(first_value(series.get(("sizes", "BucketSizeBytes", t))) for t in types) / GIB, 2)) for tier, types in TIERS}
     archived = math.floor(sum(first_value(series.get(("sizes", "BucketSizeBytes", t))) for t in OVERHEAD_TYPES) / (32 * 1024) + 0.5)
-    return {"objectCount": points[-1][1] if points else None, "archivedObjectCount": archived, "tiers": tiers, "fault": holder["fault"]}
+    return {"objectCount": points[-1][1] if points else None, "countedAt": points[-1][0] if points else None, "archivedObjectCount": archived, "tiers": tiers, "fault": holder["fault"]}
+
+def aws_time(value):
+    """A time in an AWS answer, or None when it cannot be read. The AWS CLI prints ISO 8601 text, or epoch seconds with cli_timestamp_format = wire."""
+    try:
+        return datetime.datetime.fromtimestamp(value, datetime.timezone.utc) if type(value) in (int, float) else parse_time(value)
+    except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+        return None
+
+def open_metrics(holder, reduced, creation_date, as_of, region):
+    """Why a bucket's metrics decide nothing, as (decision, message, next read, details), or None: a fault, or complete answers that collection.md's
+    "Missing metrics" calls unknown. S3 publishes no sample for an empty bucket, so a bucket without samples is unknown only while it is too new to have
+    its first ones. The report groups rows by message and next read, so what differs from bucket to bucket goes in the details."""
+    metrics_read = dict(METRICS_READ, region=region)
+    if holder["fault"]:
+        return "error", holder["fault"], metrics_read, {}
+    latest, count, window = reduced["countedAt"], reduced["objectCount"], datetime.timedelta(days=LOOKBACK_DAYS["sizes"])
+    sizes = [first_value(samples) for (group, _, storage_type), samples in holder["series"].items() if group == "sizes" and storage_type not in OVERHEAD_TYPES and samples["values"]]
+    stored = any(size > 0 for size in sizes)
+    if stored and latest is None:
+        return "needs_evidence", "CloudWatch returned a storage size but no object count for this bucket.", metrics_read, {}
+    if stored and count <= 0:
+        return "needs_evidence", "CloudWatch returned an object count of 0 and a storage size above 0 for this bucket.", metrics_read, {}
+    if sizes:
+        return None
+    if latest is not None:  # S3 stops publishing when a bucket is emptied, so an old count alone is an empty bucket
+        if count <= 0:
+            return None
+        counted = aws_time(latest)
+        if counted is None:
+            return "error", "GetMetricData returned an object count for this bucket with a timestamp that cannot be read.", metrics_read, {}
+        if counted >= window_start("sizes", as_of):
+            return "needs_evidence", ("CloudWatch returned an object count for this bucket, but no size in the last %d days for the storage types this assessment reads. "
+                                      "The size is missing, or the objects are in a type that is not read, such as Reduced Redundancy." % window.days), dict(STORAGE_TYPES_READ, region=region), {}
+        return None
+    created = aws_time(creation_date)
+    if created is None:
+        return ("needs_evidence", "S3 has no storage metrics for this bucket and the listing gives no creation date that can be read: the bucket is empty, or too new to have them.",
+                {"kind": "aws_read", "name": "ListBuckets", "service": "s3api", "region": region, "parameters": {"BucketRegion": region}}, {})
+    if created <= as_of - window:
+        return None
+    return ("needs_evidence", "S3 has no storage metrics for this bucket, and the bucket listing dates it less than %d days before this assessment: it is empty, or too new to have them. "
+            "S3 can also change that date when the bucket is edited. Run the assessment again %d days after it; the row's details hold both dates." % (window.days, window.days),
+            metrics_read, {"listed_creation_date": iso_js(created), "run_again_after": iso_js(created + window)})
 
 # --- lifecycle rules ---------------------------------------------------------------------------------------------------
 
@@ -799,7 +851,8 @@ def assess_metrics(bucket, reduced, resource, checks, quals, stop):
         return stop("HasObjectMetrics", "not_evaluated", value, "Not run: the economic row this check needs is missing.")
     value["metricGaps"] = gaps
     if reason:
-        return stop("HasObjectMetrics", "fail", dict(value, reason=reason), "Object metrics do not support the estimate: %s." % reason)
+        status, message = ("not_evaluated", reduced["open"][1]) if reduced["open"] else ("fail", "Object metrics do not support the estimate: %s." % reason)
+        return stop("HasObjectMetrics", status, dict(value, reason=reason), message)
     checks.append(("HasObjectMetrics", "pass", value, None))
     fee_value = {"transitionableSizeGb": t, "candidateObjectCount": estimate["candidateObjectCount"], "averageObjectSizeKb": estimate["averageObjectSizeKb"], "minObjectSizeKb": MIN_OBJECT_SIZE_KB,
                  "smallObjectFraction": estimate["smallObjectShare"], "annualMonitoringFeeUsd": estimate["monitoringFee"], "annualNetSavingsUsd": estimate["netSavings"],
@@ -967,15 +1020,18 @@ def run(args):
         return close()
     metrics, id_map = collect_metrics(evidence, present, region, as_of, profile, workers)
     reduced = {bucket: None if metrics[bucket]["missing"] else reduce_metrics(metrics[bucket]) for bucket in present}
+    for bucket, r in reduced.items():
+        if r is not None:
+            r["open"] = open_metrics(metrics[bucket], r, listed[bucket].get("CreationDate"), as_of, region)
     # A bucket whose complete metrics show 0.00 GiB in every storage class cannot pass HasObjectMetrics, so its three configuration reads are not made.
-    # A faulted answer is not empty: HasObjectMetrics would not fail but end as an error, so an earlier order must still be able to reject the bucket.
-    unread = {bucket for bucket in present if reduced[bucket] is not None and not metrics[bucket]["fault"] and pricing_mode != "supplied"
+    # A faulted or unknown answer is not empty: HasObjectMetrics would not fail but stay open, so an earlier order must still be able to reject the bucket.
+    unread = {bucket for bucket in present if reduced[bucket] is not None and not reduced[bucket]["open"] and pricing_mode != "supplied"
               and not any(size > 0 for size in reduced[bucket]["tiers"].values())}
     reads = bucket_reads(evidence, [bucket for bucket in buckets if bucket not in unread], [bucket for bucket in present if bucket not in unread], region, profile, workers)
     reads.update({bucket: {"unread": True} for bucket in unread})
     calculations["metric_queries"] = id_map
     # 3. economics by mode: the public catalog or supplied rows
-    economics, economics_problem, catalog_refs = {}, None, []
+    economics_problem, catalog_refs = None, []
     if pricing_mode == "public_prices":
         dimensions, catalog_problem = read_catalog(evidence, region)
         catalog_refs = ["evidence/economics.json#/catalog"] if "catalog" in evidence.files.get("economics", {}) else []
@@ -1034,8 +1090,8 @@ def run(args):
                 issues.append({"kind": "read_error", "stage": "collection", "resource_id": bucket, "message": "%s failed: %s: %s" % (operation, read["error"]["code"], read["error"]["message"]), "request": request})
         if not rejected and read_problem is None and reads.get(bucket, {}).get("tagging", {}).get("missing"):
             read_problem = ("needs_evidence", "The GetBucketTagging response for this bucket was not supplied.", reads[bucket]["tagging"]["missing"])
-        if not rejected and read_problem is None and r is not None and r["fault"]:
-            read_problem = ("error", r["fault"], dict(METRICS_READ, region=region), metrics[bucket]["refs"])
+        if not rejected and read_problem is None and r is not None and r["open"]:
+            read_problem = (*r["open"][:3], metrics[bucket]["refs"])
         if not rejected and read_problem is None and in_listing and r is None:
             read_problem = ("needs_evidence", "The GetMetricData responses for this bucket were not supplied.", metrics[bucket]["missing"])
         problem = read_problem or problem  # a failed or missing read names the next read before any economics input
@@ -1059,7 +1115,8 @@ def run(args):
             extra["nativeCalculation" if pricing_mode == "supplied" else "modeledCalculation"] = {"annualSavings": resource["totalSavings"], "origin": "resource.totalSavings gross fallback; not a net saving"}
         if row_quals:
             finding["qualifications"] = row_quals
-        details = dict({"tier_sizes_gb": dict(r["tiers"])} if r else {}, **extra, **({"exception": exception} if exception else {}))
+        details = dict({"tier_sizes_gb": dict(r["tiers"])} if r else {}, **extra, **({"exception": exception} if exception else {}),
+                       **(r["open"][3] if r and r["open"] and checks[-1][0] == "HasObjectMetrics" else {}))  # only on a row whose last reason refers to them
         refs = [ref for file in ("tagging", "lifecycle", "intelligent-tiering") for ref in reads.get(bucket, {}).get(file, {}).get("refs", [])] + (metrics[bucket]["refs"] if bucket in metrics else []) + catalog_refs
         if r or economic_row:
             calculations[row_id] = dict({"inputs": {"objectCount": r["objectCount"], "archivedObjectCount": r["archivedObjectCount"], "tiers": r["tiers"]}} if r else {},
