@@ -11,7 +11,8 @@ Every command but guide prints one JSON line. Exit 0: done. Exit 3: in progress,
 # HANDLERS (one per state), status_resource, cleanup_resource and next_action.
 # A plan entry may carry `confirm_name` (apply needs it typed back as --confirm-name) and `confirmations` ({option: why}: apply needs
 # each option, one of APPLY_OPTIONS). A step may carry `iam` (the IAM actions of a write), `manual` (a step only a person runs) and `kinds`
-# (the plan lists it only for an entry whose `variant` is one of them; the guide lists every step).
+# (the plan lists it only for an entry whose `variant` is one of them; the guide lists every step). A step's text can name another step as
+# `{step:<id>}`: the guide shows its number.
 import argparse
 import datetime
 import errno
@@ -42,6 +43,13 @@ LOST_CODES = ("CLIError",)  # no answer from AWS (a timeout, a dropped connectio
 SERVER_ERRORS = ("InternalError", "InternalFailure", "InternalFailureException", "ServiceUnavailable", "Unavailable", "RequestTimeout",
                  "RequestTimeoutException")  # AWS may have acted
 NOT_SENT = "CLINotSent"  # the AWS CLI stopped before sending (bad parameters, configuration or credentials): nothing reached AWS
+CREDENTIAL_CODES = ("ExpiredToken", "ExpiredTokenException", "RequestExpired", "InvalidClientTokenId", "UnrecognizedClientException", "AuthFailure",
+                    "InvalidAccessKeyId", "InvalidToken", "SignatureDoesNotMatch")  # AWS refused the credentials themselves, not a permission
+CREDENTIAL_TEXT = re.compile(  # the AWS CLI found, loaded or refreshed no usable credentials, so it signed and sent nothing; an expired SSO session exits 255
+    r"Unable to locate (?:credentials|authorization token)|Partial credentials found in|Error when retrieving (?:credentials|token) from|"
+    r"Error loading SSO Token|The SSO session associated with this profile|when resolving AWS credentials or|Error loading login session token|"
+    r"Your session has expired(?:\.| or credentials have changed)|Unable to (?:create or )?refresh login credentials|"
+    r"Error loading or redeeming a login authorization code|refreshed credentials are still expired")
 DENIED_CODES = ("UnauthorizedOperation", "AccessDenied", "AccessDeniedException")
 TRANSIENT_CODES = LOST_CODES + SERVER_ERRORS + ("RequestLimitExceeded", "Throttling", "ThrottlingException")  # NOT_SENT is not: credentials or parameters do not mend on a rerun
 API_REGIONS = {"global": "us-east-1"}  # a finding of a global service (CloudFront) is called in the Region its API signs in
@@ -61,6 +69,24 @@ def retry_later(code):
     """An error a later run may not get: no answer, a server error, a throttle, or the skill's RETRY_LATER. Any other code (a denial,
     a parameter AWS or the CLI rejects, missing credentials, a resource AWS does not know) gives the same answer on every run, so it is final."""
     return lost_code(code) or code in TRANSIENT_CODES or code in RETRY_LATER
+
+
+def credential_error(error):
+    """Whether a call's error (its record's `error`) says the credentials are missing, expired or not valid: the person fixes them, then the
+    same command works. A denied permission is not one."""
+    return error["code"] in CREDENTIAL_CODES or (error["code"] == NOT_SENT and bool(CREDENTIAL_TEXT.search(error["message"])))
+
+
+def unread(what, error, done="read"):
+    """A read of plan_resource that failed, as the entry's field: `credentials` when they stopped working, so every later read would fail the
+    same way and plan ends its checks; `unchecked` when a later run may answer it (a throttle, a server error, no answer), so plan writes
+    nothing and its next action is "plan again"; otherwise `refusal`, which sends the person to the proposal. An answer that lacks what was
+    read (EmptyAnswer) is a refusal, also where apply tries it again: nothing is approved yet, and the person looks. `error` is the call's
+    "CODE: message"; `done` is the verb of the reason."""
+    code, _, message = error.partition(": ")
+    if credential_error({"code": code, "message": message}):
+        return {"credentials": "the credentials stopped working during its check: %s" % error}
+    return {"unchecked" if retry_later(code) and code != "EmptyAnswer" else "refusal": "%s could not be %s: %s" % (what, done, error)}
 
 
 class UsageError(Exception):
@@ -144,7 +170,7 @@ def aws(service, operation, params, region, profile=None):
         json.dump(params, handle)
     command = ["aws", service, kebab(operation), "--cli-input-json", "file://" + handle.name, "--output", "json", "--no-cli-pager",
                "--region", region] + (["--profile", profile] if profile else [])
-    env = dict(os.environ, AWS_PAGER="")
+    env = dict(os.environ, AWS_PAGER="", AWS_CLI_ERROR_FORMAT="legacy")  # the error code below is read from the legacy text
     if write:
         env["AWS_MAX_ATTEMPTS"] = "1"  # the CLI's default of three attempts could send a write twice
     else:
@@ -168,8 +194,10 @@ def aws(service, operation, params, region, profile=None):
         record["output"] = output
     else:
         match = re.search(r"An error occurred \(([\w.]+)\) when calling the \w+ operation(?: \([^)]*\))?: (.*)", stderr, re.S)
-        # exit 252 (parameters) and 253 (configuration, credentials): the CLI stopped before it sent anything
-        code, message = (match.group(1), match.group(2).strip()) if match else (NOT_SENT if returncode in (252, 253) else "CLIError", stderr)
+        # exit 252 (parameters) and 253 (configuration, credentials): the CLI stopped before it sent anything. Exit 255 with a credential
+        # error too, but a read is tried again when the container's credential endpoint (CloudShell, ECS, EKS) gave no usable answer
+        unsent = returncode in (252, 253) or (returncode == 255 and CREDENTIAL_TEXT.search(stderr) and (write or "Error retrieving metadata" not in stderr))
+        code, message = (match.group(1), match.group(2).strip()) if match else (NOT_SENT if unsent else "CLIError", stderr)
         record["error"] = {"code": code, "message": message}
     CALLS.append(record)
     return record
@@ -212,8 +240,8 @@ def render(entry, values=None, dry_run=False):
     words = ["aws", entry["service"], kebab(entry["operation"])]
     for key, value in params.items():
         flag = "--" + kebab(key)
-        if value is True:
-            words.append(flag)
+        if isinstance(value, bool):  # the AWS CLI spells a false flag --no-<flag>
+            words.append(flag if value else "--no-" + flag[2:])
         elif isinstance(value, list) and value and all(isinstance(item, (str, int)) for item in value):
             words += [flag] + [shell_word(item) for item in value]
         elif isinstance(value, (dict, list)):
@@ -259,7 +287,8 @@ def guide_block():
         lines.append("")
     lines += ["## States and recovery", "", "| State | What it means | What to do |", "| --- | --- | --- |"]
     lines += ["| `%s` | %s | %s |" % (state, meaning, action) for state, (meaning, action) in RECOVERY.items()]
-    return "\n".join(lines) + "\n"
+    numbers = {entry["id"]: str(number) for number, entry in enumerate(STEPS, 1)}
+    return re.sub(r"\{step:(\w+)\}", lambda named: numbers[named.group(1)], "\n".join(lines) + "\n")
 
 
 def read_json(path, what):
@@ -398,6 +427,7 @@ class Context:
         self.entries = {entry[ID_KEY]: entry for entry in plan[RESOURCES_KEY]}
         self.halted, self.reasons, self.dry_runs, self.prior = {}, {}, set(), list((execution or {}).get("calls", []))
         self.first_call = len(CALLS)
+        self.recovery_saved = set()  # the resources whose recovery record this run saved
 
     def values(self, rid=None, **extra):
         values = {"region": self.region, "plan-id": self.plan["plan_id"]}
@@ -472,10 +502,12 @@ class Context:
 
     def keep_recovery(self, rid, saved):
         """Save what the resource's first write replaces, as a JSON file beside execution.json, before that write is sent. True once
-        saved (a resumed run keeps the first record: by then a write may have changed the resource); False when it cannot be saved,
-        with the resource halted as failed and nothing sent. With RECOVERY_RECORD set, write() sends nothing until this succeeded."""
+        saved; False when it cannot be saved, with the resource halted as failed and nothing sent. Once a write may have reached AWS, a
+        resumed run keeps the first record: the resource may no longer be what it was. Until then each run saves it again, so a run
+        that follows a refused write does not act with an earlier run's copy of the resource. With RECOVERY_RECORD set, write() sends
+        nothing until this succeeded."""
         rec = self.record(rid)
-        if rec.get("recovery"):
+        if rec.get("recovery") and resource_started(rec):
             return True
         safe = re.sub(r"[^\w.-]", "_", rid)  # an ID that needed changing gets a short hash of itself, so two IDs never share a file
         path = os.path.join(os.path.dirname(self.path), "recovery-%s.json" % (
@@ -488,8 +520,15 @@ class Context:
             self.halt(rid, "the recovery record %s could not be saved (%s), so nothing was sent" % (path, fault), False)
             return False
         rec["recovery"] = {"path": path, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "saved_at": moment}
+        self.recovery_saved.add(rid)
         self.save()
         return True
+
+    def recovery_stale(self, rid):
+        """Whether an earlier run saved the resource's recovery record and no write may have reached AWS since: the resource may have
+        changed, so a handler of a state reached without a write reads it and saves the record again before it sends one."""
+        rec = self.record(rid)
+        return bool(rec.get("recovery")) and not resource_started(rec) and rid not in self.recovery_saved
 
     def expired(self, rid, rec):
         """Whether the plan expired before this resource's first write; the resource is then stopped. Asked at each resource's first
@@ -625,8 +664,10 @@ def cmd_plan(args):
     identity = ctx.call("account")
     plan["caller_identity"] = identity.get("output") or identity.get("error")
     general, unchecked = None, {}  # unchecked: the resources a read could not check; then no plan is written
+    later = True  # whether a later run may get the answers that are missing; if not, the person fixes the credentials first
     if "error" in identity:
         unchecked = {rid: "the account could not be checked: %s" % identity["error"]["code"] for rid in ids}
+        later = retry_later(identity["error"]["code"])
     elif identity["output"].get("Account") != assessment["account"]:
         general = "the credentials are for account %s; the finding is for account %s" % (identity["output"].get("Account"), assessment["account"])
     elif region not in assessment["regions"]:
@@ -643,6 +684,9 @@ def cmd_plan(args):
         else:
             ctx.entries[rid] = {ID_KEY: rid}  # what the live check's reads need: the resource's ID
             entry = dict(plan_resource(ctx, finding, rid), **{ID_KEY: rid})
+            if entry.get("credentials"):  # every later read would fail the same way
+                unchecked[rid], later = entry["credentials"], False
+                break
             entry.setdefault("refusal", None)
             if entry.get("unchecked"):  # plan_resource's why, for a read a later run may answer (a throttle, a server error)
                 unchecked[rid] = entry["unchecked"]
@@ -652,11 +696,9 @@ def cmd_plan(args):
             if not s.get("manual") and (not s.get("kinds") or entry.get("variant") in s["kinds"])]
         plan[RESOURCES_KEY].append(entry)
     if unchecked:  # a plan that checked only some resources is not one to approve: nothing is written, and the same --out stays usable
-        account = "error" in identity
-        later = not account or retry_later(identity["error"]["code"])
         rows = [{ID_KEY: rid, "state": "not_checked" if rid in unchecked else "not_planned", "reason": unchecked.get(rid),
                  "next_action": PLAN_AGAIN if later else "fix the credentials, then run plan again with the same command; nothing was written"} for rid in ids]
-        reason = (unchecked[ids[0]] if account else "; ".join("%s: %s" % (rid, unchecked[rid]) for rid in ids if rid in unchecked)) + "; nothing was written"
+        reason = (unchecked[ids[0]] if "error" in identity else "; ".join("%s: %s" % (rid, unchecked[rid]) for rid in ids if rid in unchecked)) + "; nothing was written"
         return emit("plan", "in_progress" if later else "failed", rows, None, None, reason, {"plan": None})
     plan["calls"] = CALLS[ctx.first_call:]
     path = os.path.join(out, "plan.json")
@@ -1042,7 +1084,8 @@ def main(argv=None):
 # more safely: a finding no older than 24 hours before the grants and before the delete, the user and the receiver checked live before
 # the grants and before the delete, the user's record, group
 # memberships, tags and the assets' permissions saved before the first write, the delete only after every grant and with the user's
-# name typed back, and each write sent once and reconciled from AWS.
+# name typed back, an administrator only with --confirm-admin-delete, what the delete would leave without an owner searched at plan and
+# again before the delete, and each write sent once and reconciled from AWS.
 SKILL_ID, FIXER_ID = "co-quicksight-idle-users", "quicksight-idle-users"
 RESOURCES_KEY, ID_KEY = "users", "user_arn"
 ASSETS = (  # (finding key, singular, ID parameter, permissions operation suffix): the hosted fixer's order
@@ -1075,6 +1118,7 @@ OWNED = (  # (key, singular, search operation, summary list, ID field, permissio
     ("dataSources", "data source", "SearchDataSources", "DataSourceSummaries", "DataSourceId", "DataSource"),
     ("folders", "folder", "SearchFolders", "FolderSummaryList", "FolderId", "Folder"))
 OWNER_ROLES = ("ADMIN", "AUTHOR", "ADMIN_PRO", "AUTHOR_PRO")  # the roles that can own the assets; any other, or none, is refused
+ADMIN_ROLES = ("ADMIN", "ADMIN_PRO")  # an administrator of the QuickSight account: its delete needs --confirm-admin-delete
 CLOCK_SKEW = datetime.timedelta(minutes=5)  # a finding dated later than now by more than this is refused: its time is wrong
 ALLOWED_READS = frozenset({("sts", "GetCallerIdentity"), ("quicksight", "DescribeUser"), ("quicksight", "ListUserGroups"),
                            ("quicksight", "ListTagsForResource")} | {("quicksight", "Describe%sPermissions" % kind) for kind in ACTIONS}
@@ -1082,7 +1126,7 @@ ALLOWED_READS = frozenset({("sts", "GetCallerIdentity"), ("quicksight", "Describ
 ALLOWED_WRITES = frozenset({("quicksight", "DeleteUserByPrincipalId")} | {("quicksight", "Update%sPermissions" % kind) for kind in ACTIONS})
 STATES = ("planned", "granting", "granted", "delete_submitted", "deleted", "failed", "stopped")
 TERMINAL_STATES = ("deleted", "failed", "stopped")
-ACT_NOW_STATES = ("granting", "granted")  # the next step needs no wait on AWS
+ACT_NOW_STATES = ("planned", "granting", "granted")  # the next step needs no wait on AWS; `granting` goes back to `planned`
 RETRY_LATER = ("ThrottlingException", "ConcurrentUpdatingException", "ConflictException", "LimitExceededException",
                "ResourceUnavailableException")  # AWS made no change; try again later
 MAX_FINDING_AGE = datetime.timedelta(hours=24)  # a deletion AWS cannot undo rests on a finding made the same day
@@ -1090,12 +1134,13 @@ RECOVERY_RECORD = True  # the user's record, groups, tags and the assets' permis
 GRANT_SETTLE = datetime.timedelta(seconds=10)  # the hosted fixer waits 10 seconds between the last grant and the delete
 RECONCILE_GRACE = datetime.timedelta(minutes=5)  # how long after a lost answer AWS may take to show the delete
 PLAN_OPTIONS = (("--receiver", {"help": "the user ARN that receives the assets, instead of the one the assessment proposed; not a reader"}),)
-APPLY_OPTIONS = ()
+APPLY_OPTIONS = (("--confirm-admin-delete", {"action": "store_true", "help": "the person agreed to delete a user that is an administrator "
+                                                                         "of the QuickSight account"}),)
 PLACEHOLDERS = (("region", "the user's QuickSight identity Region, from the user ARN"), ("account-id", "the account ID"),
                 ("user-arn", "the idle user's ARN"), ("user-name", "the idle user's `UserName`"), ("principal-id", "the idle user's `PrincipalId`"),
                 ("receiver-arn", "the receiver's ARN"), ("receiver-name", "the receiver's `UserName`"),
                 ("dashboard-id", "each listed dashboard"), ("analysis-id", "each listed analysis"), ("data-set-id", "each listed data set"),
-                ("data-source-id", "each listed data source"), ("folder-id", "each folder the user owns, from the search before the delete"))
+                ("data-source-id", "each listed data source"), ("folder-id", "each folder the user owns, from the search of its folders"))
 
 
 def asset_steps():
@@ -1115,39 +1160,44 @@ def asset_steps():
                       "service": "quicksight", "operation": "Update%sPermissions" % kind,
                       "params": {"AwsAccountId": "<account-id>", parameter: placeholder,
                                  "GrantPermissions": [{"Principal": "<receiver-arn>", "Actions": ACTIONS[kind]}]},
-                      "check": "it answers without an error; the %s's permissions (step %s) then show the receiver with these actions. It adds to "
-                               "the existing permissions and revokes none." % (singular, "%d"),
+                      "check": "it answers without an error; the %s's permissions (step {step:read_%s}) then show the receiver with these actions. It "
+                               "adds to the existing permissions and revokes none." % (singular, kind.lower()),
                       "permission": "`quicksight:Update%sPermissions`" % kind,
-                      "recovery": "nothing is deleted yet. A lost answer: read the %s's permissions (step %s) before sending it again." % (
-                          singular, "%d")})
+                      "recovery": "nothing is deleted yet. A lost answer: read the %s's permissions (step {step:read_%s}) before sending it again." % (
+                          singular, kind.lower())})
     for key, operation, filter_name, collection, id_field in SEARCHES:
         steps.append({"id": "search_%s" % key.lower(), "title": "Search the user's %s" % {"dataSets": "data sets", "dataSources": "data sources",
                                                                                          "folders": "sole-owner folders"}.get(key, key),
-                      "when": "apply, before the delete", "service": "quicksight", "operation": operation,
+                      "when": "plan; apply, before the delete", "service": "quicksight", "operation": operation,
                       "params": {"AwsAccountId": "<account-id>", "Filters": [{"Name": filter_name, "Operator": "StringEquals", "Value": "<user-arn>"}]},
                       "check": ("`%s` is a list, each item with its `%s`, and the answer holds no `NextToken` (the AWS CLI reads every page); "
-                                "otherwise the delete is not sent: the run halts, the state stays `granted` and `apply` exits 1. " % (collection, id_field)) + (
-                          "No folder is listed: a folder the user is the sole owner of stops the run before the delete, since the finding lists "
-                          "no folders and the fixer hands none over. `UnsupportedUserEditionException`: the account's edition has no folders, so "
-                          "there is none." if key == "folders" else
-                          "Every `%s` in it%s is one the receiver was granted and that still exists; any other one stops the run before the "
-                          "delete: the plan did not cover it, or AWS read it as gone." % (id_field, " whose `Status` is not `DELETED`" if key == "analyses" else "")) +
+                                "otherwise plan refuses the user, and at apply the delete is not sent: the run halts, the state stays `granted` "
+                                "and `apply` exits 1. " % (collection, id_field)) + (
+                          "No folder is listed: a folder the user is the sole owner of is refused at plan and stops the run before the delete, "
+                          "since the finding lists no folders and the fixer hands none over. `UnsupportedUserEditionException`: the account's "
+                          "edition has no folders, so there is none." if key == "folders" else
+                          "Every `%s` in it%s is one the finding lists and that still exists (at apply: one the receiver was granted); any other "
+                          "one is refused at plan and stops the run before the delete: the finding did not list it, or AWS read it as gone." % (
+                              id_field, " whose `Status` is not `DELETED`" if key == "analyses" else "")) +
                                " Only the identity Region is searched: assets in other Regions are not (`plan.md` says so).",
                       "permission": "`quicksight:%s`" % operation})
     for key, singular, operation, collection, id_field, kind in OWNED:
         steps.append({"id": "owned_%s" % key.lower(), "title": "Search every %s the user owns, with others too" % singular,
-                      "when": "apply, before the delete", "service": "quicksight", "operation": operation,
+                      "when": "plan; apply, before the delete", "service": "quicksight", "operation": operation,
                       "params": {"AwsAccountId": "<account-id>", "Filters": [{"Name": "DIRECT_QUICKSIGHT_OWNER", "Operator": "StringEquals", "Value": "<user-arn>"}]},
-                      "check": ("`%s` is a list, complete and with each `%s`, as for the searches above%s. Each one the receiver was not granted: "
-                                "its permissions (step %s) show `quicksight:Update%sPermissions` for a principal this plan does not delete (another "
-                                "user, a group, or a user of the plan that stopped), an owner who stays; otherwise the run stops before the delete. "
-                                "One read as gone has no owner to lose.") % (
-                          collection, id_field, "; `UnsupportedUserEditionException` means no folders" if key == "folders" else "", "%d", kind),
+                      "check": ("`%s` is a list, complete and with each `%s`, as for the searches above%s. Each one the finding does not list (at "
+                                "apply: the receiver was not granted): its permissions (step {step:read_%s}) show `quicksight:Update%sPermissions` for a "
+                                "principal this plan does not delete (another user or a group), an owner who stays; otherwise the user is refused "
+                                "at plan, and the run stops before the delete. At plan every user the plan command names counts as deleted, "
+                                "also one the plan then refuses; at apply a user of the plan that was refused or stopped stays. One read as gone "
+                                "has no owner to lose.") % (
+                          collection, id_field, "; `UnsupportedUserEditionException` means no folders" if key == "folders" else "", kind.lower(), kind),
                       "permission": "`quicksight:%s`" % operation})
-    steps.append({"id": "read_folder", "title": "Read the permissions of each folder the user owns", "when": "apply, before the delete",
+    steps.append({"id": "read_folder", "title": "Read the permissions of each folder the user owns", "when": "plan; apply, before the delete",
                   "service": "quicksight", "operation": "DescribeFolderPermissions", "params": {"AwsAccountId": "<account-id>", "FolderId": "<folder-id>"},
-                  "check": "`Permissions` is a list and the answer holds no `NextToken` (the AWS CLI reads every page); otherwise the delete is not "
-                           "sent: the run halts, the state stays `granted` and `apply` exits 1. `ResourceNotFoundException`: the folder is gone.",
+                  "check": "`Permissions` is a list and the answer holds no `NextToken` (the AWS CLI reads every page); otherwise plan refuses "
+                           "the user, and at apply the delete is not sent: the run halts, the state stays `granted` and `apply` exits 1. "
+                           "`ResourceNotFoundException`: the folder is gone.",
                   "permission": "`quicksight:DescribeFolderPermissions`"})
     return steps
 
@@ -1160,7 +1210,9 @@ STEPS = tuple([
      "operation": "DescribeUser", "params": {"AwsAccountId": "<account-id>", "Namespace": "default", "UserName": "<user-name>"},
      "check": "the user exists with `Arn` `<user-arn>` and `PrincipalId` `<principal-id>`; before the first grant and before the delete, its "
               "record is what the plan recorded. The finding is no older than 24 hours (`run.observed_at` in the assessment) and not dated later than "
-              "now: otherwise it is refused, run the assessment again.",
+              "now: otherwise it is refused, run the assessment again. A `Role` of `ADMIN` or `ADMIN_PRO` is an administrator of the QuickSight "
+              "account: apply then needs `--confirm-admin-delete`, which `plan.md`'s apply command carries: the agent keeps it only when the "
+              "person agreed to delete an administrator, and otherwise removes it.",
      "permission": "`quicksight:DescribeUser`", "recovery": "`ResourceNotFoundException`: the user is gone; nothing to change."},
     {"id": "user_tags", "title": "Check the user's tags", "when": "plan; apply before the first write and before the delete", "service": "quicksight",
      "operation": "ListTagsForResource", "params": {"ResourceArn": "<user-arn>"},
@@ -1169,7 +1221,8 @@ STEPS = tuple([
      "operation": "DescribeUser",
      "params": {"AwsAccountId": "<account-id>", "Namespace": "default", "UserName": "<receiver-name>"},
      "check": "the receiver exists with `Arn` `<receiver-arn>`, is not the idle user, and its `Role` is `ADMIN`, `AUTHOR`, `ADMIN_PRO` or "
-              "`AUTHOR_PRO`, a role that can own the assets; any other role, or none, is refused.",
+              "`AUTHOR_PRO`, a role that can own the assets; any other role, or none, is refused. So is a receiver whose `Active` is `false`; "
+              "an answer without `Active` is not refused.",
      "permission": "`quicksight:DescribeUser`"},
     {"id": "groups", "title": "Read the user's group memberships", "when": "apply, before the first write", "service": "quicksight",
      "operation": "ListUserGroups", "params": {"AwsAccountId": "<account-id>", "Namespace": "default", "UserName": "<user-name>"},
@@ -1182,26 +1235,19 @@ STEPS = tuple([
      "params": {"AwsAccountId": "<account-id>", "Namespace": "default", "PrincipalId": "<principal-id>"},
      "check": "it answers without an error. AWS cannot undo it: a user registered again with the same name is a new principal.",
      "permission": "`quicksight:DeleteUserByPrincipalId`",
-     "recovery": "a lost answer: do not send it again; step %d shows whether the user is gone."},
+     "recovery": "a lost answer: do not send it again; step {step:verify_deleted} shows whether the user is gone."},
     {"id": "verify_deleted", "title": "Verify the user is gone", "when": "apply", "service": "quicksight", "operation": "DescribeUser",
      "params": {"AwsAccountId": "<account-id>", "Namespace": "default", "UserName": "<user-name>"},
      "check": "`ResourceNotFoundException`, or a user with another `PrincipalId`: one registered again with the same name, a new principal; "
               "the deleted one is gone.", "permission": "`quicksight:DescribeUser`"},
 ])
-for _entry in STEPS:  # step numbers in the recovery text, from the steps' order
-    if _entry["id"].startswith("grant_"):
-        _number = [s["id"] for s in STEPS].index("read_" + _entry["id"][6:]) + 1
-        _entry["recovery"], _entry["check"] = _entry["recovery"] % _number, _entry["check"] % _number
-    elif _entry["id"].startswith("owned_"):
-        _kind = next(kind for key, _, _, _, _, kind in OWNED if "owned_" + key.lower() == _entry["id"])
-        _entry["check"] = _entry["check"] % ([s["id"] for s in STEPS].index("read_" + _kind.lower()) + 1)
-    elif _entry["id"] == "delete_user":
-        _entry["recovery"] = _entry["recovery"] % ([s["id"] for s in STEPS].index("verify_deleted") + 1)
 RECOVERY = {
     "planned": ("Approved, nothing sent yet; or AWS refused the first write, so nothing changed.", "Run `apply` again."),
     "granting": ("The recovery record is saved; some grants may have been sent. The user still exists.",
-                 "Run `apply` again: it checks each asset's permissions and grants only what is missing."),
-    "granted": ("Every grant succeeded; the user still exists.", "Run `apply` again: it checks the user and deletes it."),
+                 "Run `apply` again: it checks each asset's permissions and grants only what is missing. When no write has reached AWS yet, "
+                 "it first goes back to `planned`: it reads the user again and saves the recovery record again."),
+    "granted": ("Every grant succeeded; the user still exists.", "Run `apply` again: it checks the user and deletes it. When no write has "
+                "reached AWS yet, it first reads the user's groups, tags and the assets' permissions again and saves the recovery record again."),
     "delete_submitted": ("The delete was sent.", "Run `apply` again: it checks that the user is gone."),
     "deleted": ("The user is deleted and the receiver holds owner-level permissions on the listed assets that still exist. The recovery record keeps the user's record, groups, tags and "
                 "the assets' permissions before the change.",
@@ -1294,6 +1340,8 @@ def receiver_refusal(receiver, receiver_arn, rid):
         return "the receiver's ARN is %s, not %s" % (receiver.get("Arn"), receiver_arn)
     if receiver.get("Role") not in OWNER_ROLES:
         return "the receiver %s is a %s, not %s; only those roles can own the assets" % (receiver.get("UserName"), receiver.get("Role"), ", ".join(OWNER_ROLES))
+    if receiver.get("Active") is False:  # only AWS saying so: an answer without the field is not read as "not active"
+        return "the receiver %s is not active (AWS shows Active: false); name an active user as the receiver" % receiver.get("UserName")
     return None
 
 
@@ -1344,32 +1392,49 @@ def plan_resource(ctx, finding, rid):
     entry["confirm_name"] = name
     ctx.entries[rid].update(entry)  # what the live check's reads need: the account, the names and the principal
     user, error = read_user(ctx, rid)
-    if error:
-        return dict(entry, refusal="the user could not be read: %s" % error)
+    if error:  # a read a later run may answer (a throttle, a server error) writes no plan; any other failed read refuses the user
+        return dict(entry, **unread("the user", error))
     entry["current"] = user_view(user)
     refusal = user_refusal(user, entry)
     if refusal:
         return dict(entry, refusal=refusal)
     tags, error = read_tags(ctx, rid)
     if error:
-        return dict(entry, refusal="the user's tags could not be read: %s" % error)
+        return dict(entry, **unread("the user's tags", error))
     if "cloudfix:dontFixIt" in tags:
         return dict(entry, refusal="the user carries the cloudfix:dontFixIt tag")
     entry["current"]["tags"] = tags
     receiver, error = read_user(ctx, rid, "receiver")
     if error:
-        return dict(entry, refusal="the receiver could not be read: %s" % error)
+        return dict(entry, **unread("the receiver", error))
     entry["receiver"] = user_view(receiver)
     refusal = receiver_refusal(receiver, receiver_arn, rid)
     if refusal:
         return dict(entry, refusal=refusal)
+    held = set()
     for key, singular, _, kind in ASSETS:
         for asset in assets[key]:
             permissions, error = read_permissions(ctx, rid, kind, asset)
             if error:
-                return dict(entry, refusal="the permissions of %s %s could not be read: %s" % (singular, asset, error))
+                return dict(entry, **unread("the permissions of %s %s" % (singular, asset), error))
             if permissions is None:
                 entry["missing_assets"].setdefault(key, []).append(asset)
+            else:
+                held.add("%s/%s" % (key, asset))
+    # the searches apply makes before the delete, made here too, so the person is not asked to approve a plan that apply would stop after
+    # the grants. The receiver is granted the listed assets that exist. Every user this plan command names counts as one the plan
+    # deletes, also one it then refuses: apply, which knows who was refused or stopped, checks again.
+    problem = ownership_problem(ctx, rid, held, set(ctx.options[ID_KEY]), True)
+    if problem and problem[0] == "unread":
+        return dict(entry, **unread(problem[1], problem[2]))
+    if problem:  # an answer that is not whole is never "no assets"
+        return dict(entry, refusal=problem[1] if problem[0] == "stop" else "%s, so what the user owns is not known" % problem[1])
+    if user.get("Role") in ADMIN_ROLES:  # the name typed back is not enough: the person agrees to this apart from it
+        entry["confirmations"] = {"confirm_admin_delete": "%s is an administrator of the QuickSight account (role %s), so the delete removes an "
+                                                          "administrator; `plan.md`'s apply command carries the option, so the agent runs "
+                                                          "that command as printed only when the person's yes covers deleting an "
+                                                          "administrator, and otherwise removes the option" % (
+                                                              user.get("UserName"), user.get("Role"))}
     return dict(entry, refusal=None)
 
 
@@ -1382,16 +1447,25 @@ def describe_resource(entry, plan):
               if isinstance(costs.get("annual_savings"), (int, float)) else "no saving estimate in the finding")
     listed = "; ".join("%s: %s" % (key, ", ".join(ids)) for key, ids in entry["assets"].items() if ids) or "none listed"
     gone = "; ".join("%s: %s" % (key, ", ".join(ids)) for key, ids in entry.get("missing_assets", {}).items())
-    return ("%s (%s, %s) is deleted after %s (%s, from the %s) is granted owner-level permissions on its listed assets (%s), for %s.%s "
+    admin = ("" if current.get("Role") not in ADMIN_ROLES else
+             " Warning: this user is an administrator of the QuickSight account (role %s), so the delete removes an administrator. Check that "
+             "another administrator stays before approving." % current.get("Role"))
+    return ("%s (%s, %s) is deleted after %s (%s, from the %s) is granted owner-level permissions on its listed assets (%s), for %s.%s%s "
+            "The listed dashboards and analyses are the ones the user can see (the assessment searches them by `QUICKSIGHT_USER`), not only "
+            "the ones it owns, so the receiver gets owner-level permissions also on a dashboard or analysis the user could only view. "
             "AWS cannot undo the delete: a user registered again is a new principal, not this one. The user's record, group memberships, "
             "tags and the assets' permissions are saved first as the recovery record; existing permissions are kept, none is revoked. "
+            "This plan searched the user's dashboards and analyses, and the data sets, data sources and folders it alone owns, and found none "
+            "the finding does not list. It also searched the data sets, data sources and folders the user owns with others: the receiver is not "
+            "granted one the finding does not list, and each such one has another owner who stays (a group, or a user this plan does not "
+            "delete), so the delete removes only the user's ownership of it and leaves none without an owner. "
             "Before the delete the user's dashboards, analyses, data sets, data sources and sole-owner folders are searched again, and an "
             "asset the plan did not list stops the run; so does a data set, data source or folder the user owns with others when every other "
             "owner is a user this plan deletes. Two limits: only this Region (%s) is searched, so a dashboard or other asset the user owns "
             "in another Region is not found; and themes, templates and topics are not searched, nor are the users of other plans known. Check "
             "those before approving. To approve, the person types the user name `%s`. Nothing changes until then." % (
                 current.get("UserName"), current.get("Role"), current.get("IdentityType"), receiver.get("UserName"), receiver.get("Role"),
-                entry.get("receiver_source"), listed, saving, (" Gone since the assessment, so not granted: %s." % gone) if gone else "",
+                entry.get("receiver_source"), listed, saving, (" Gone since the assessment, so not granted: %s." % gone) if gone else "", admin,
                 region_of(rid), entry.get("confirm_name")))
 
 
@@ -1453,6 +1527,10 @@ def check_before_write(ctx, rid, entry, rec):
     refusal = refusal or user_refusal(user, entry)
     if not refusal and rec["state"] in ("planned", "granted") and user_view(user) != {k: v for k, v in entry["current"].items() if k != "tags"}:
         refusal = "the user's record differs from the plan's: %s" % json.dumps(user_view(user))
+    # a plan an earlier release made has no `confirmations` for an administrator and did not warn of one, so the role is checked here too
+    if not refusal and user.get("Role") in ADMIN_ROLES and not ctx.options.get("confirm_admin_delete"):
+        refusal = ("%s is an administrator of the QuickSight account (role %s), which is deleted only with --confirm-admin-delete; assess and plan "
+                   "again, so the plan warns of it" % (user.get("UserName"), user.get("Role")))
     if not refusal:
         receiver, error = read_user(ctx, rid, "receiver")
         if error:
@@ -1474,6 +1552,14 @@ def handle_planned(ctx, rid, entry, rec):
         return ctx.read_failed(rid, "the user's tags", error)
     if "cloudfix:dontFixIt" in tags:
         return ctx.move(rid, "stopped", "the user now carries the cloudfix:dontFixIt tag; nothing was sent")
+    if not save_recovery(ctx, rid, entry, user, tags):
+        return
+    ctx.move(rid, "granting", granted=[])
+
+
+def save_recovery(ctx, rid, entry, user, tags):
+    """Read the user's groups and the listed assets' permissions, and save them with the user's record and tags as the recovery record.
+    True once saved; otherwise falsy, with the user halted or stopped and nothing sent."""
     record = ctx.call("groups", rid)
     if "error" in record:
         return ctx.read_failed(rid, "the user's groups", "%s: %s" % (record["error"]["code"], record["error"]["message"]))
@@ -1489,12 +1575,17 @@ def handle_planned(ctx, rid, entry, rec):
             if error:
                 return ctx.read_failed(rid, "the permissions of %s %s" % (singular, asset), error)
             saved["permissions"].setdefault(key, {})[asset] = permissions  # None: the asset no longer exists
-    if not ctx.keep_recovery(rid, saved):
-        return
-    ctx.move(rid, "granting", granted=[])
+    return ctx.keep_recovery(rid, saved)
 
 
 def handle_granting(ctx, rid, entry, rec):
+    if ctx.recovery_stale(rid):
+        # an earlier run saved the recovery record and no write has reached AWS since (its first grant was refused, or a read failed):
+        # the user's groups, tags and the assets' permissions may have changed, so this run reads and saves them again, as `planned` does.
+        # Once this run has saved the record it is no longer stale, so the user comes back here once and goes on. What the earlier run
+        # noted as granted or gone is read again too.
+        rec.pop("gone", None)
+        return ctx.move(rid, "planned", granted=[])
     if check_before_write(ctx, rid, entry, rec) is None:
         return
     for key, singular, _, kind in ASSETS:
@@ -1529,13 +1620,19 @@ def handle_granting(ctx, rid, entry, rec):
 def handle_granted(ctx, rid, entry, rec):
     if since(rec) < GRANT_SETTLE:  # let the grants settle before the delete, as the hosted fixer does
         return
-    if check_before_write(ctx, rid, entry, rec) is None:
+    user = check_before_write(ctx, rid, entry, rec)
+    if user is None:
         return
     tags, error = read_tags(ctx, rid)
     if error:
         return ctx.read_failed(rid, "the user's tags", error)
     if "cloudfix:dontFixIt" in tags:
         return ctx.move(rid, "stopped", "the user now carries the cloudfix:dontFixIt tag; it was not deleted, and the grants already made stay")
+    # reached without a write (no listed asset, or the receiver held each one) and an earlier run sent nothing (its delete was refused, or
+    # a read failed): the record is that run's copy, so it is read and saved again here, in place; going back to `planned` would restart
+    # the settle wait on every run
+    if ctx.recovery_stale(rid) and not save_recovery(ctx, rid, entry, user, tags):
+        return
     held = set()  # the granted assets that still exist and still show the receiver: the only ones a search hit may be
     for key, singular, _, kind in ASSETS:  # a grant revoked since it was made would leave its asset without an owner
         for asset in entry["assets"][key]:
@@ -1549,54 +1646,78 @@ def handle_granted(ctx, rid, entry, rec):
             if permissions is not None and not holds(permissions, entry["receiver_arn"], kind):
                 return ctx.move(rid, "stopped", "%s %s no longer shows the receiver's permissions, so the receiver would not own it; the user was "
                                                 "not deleted, the grants already made stay; assess and plan again" % (singular, asset))
-    for key, _, _, collection, id_field in SEARCHES:  # an asset the plan did not list would lose its owner with the user
-        found = search(ctx, rid, "search_%s" % key.lower(), "the user's %s" % key, key, collection, id_field)
-        if found is None:
-            return
-        # compared with the grants made, not with the plan: an asset read as gone (at its grant or just above) but still found is not
-        # one the receiver holds, so the two answers disagree: the run stops for good (`stopped`, nothing deleted), and a new plan is needed
-        unlisted = [asset for asset in found if key == "folders" or "%s/%s" % (key, asset) not in held]
-        if unlisted:
-            return ctx.move(rid, "stopped", "the user now owns %s %s, which the receiver was not granted; it was not deleted, the grants already made "
-                                            "stay; assess and plan again" % (key, ", ".join(unlisted)) if key != "folders" else
-                            "the user is the sole owner of folder %s, which the fixer does not hand over; it was not deleted, the grants "
-                            "already made stay; give the folder another owner, then assess and plan again" % ", ".join(unlisted))
     leaving = {other[ID_KEY] for other in ctx.plan[RESOURCES_KEY]  # the users this plan may still delete, this one too; a stopped one stays
                if not other.get("refusal") and not other.get("done") and ctx.record(other[ID_KEY]).get("state") != "stopped"}
-    shared = []  # what the user owns, with others too, that the receiver does not: every search is read whole before any of it
-    for key, singular, _, collection, id_field, kind in OWNED:
-        found = search(ctx, rid, "owned_%s" % key.lower(), "every %s the user owns" % singular, key, collection, id_field)
-        if found is None:
-            return
-        shared += [(singular, kind, asset) for asset in found if "%s/%s" % (key, asset) not in held]
-    for singular, kind, asset in shared:  # its other owners may all be users this plan deletes
-        permissions, error = read_owned(ctx, rid, kind, asset)
-        if error:
-            return ctx.read_failed(rid, "the permissions of %s %s" % (singular, asset), error)
-        if permissions is not None and not any(
-                isinstance(item, dict) and item.get("Principal") not in leaving and isinstance(item.get("Actions"), list)
-                and "quicksight:Update%sPermissions" % kind in item["Actions"] for item in permissions):
-            return ctx.move(rid, "stopped", "%s %s has no owner but users this plan deletes, so it would be left without one; the user was not "
-                                            "deleted, the grants already made stay; give it another owner, then assess and plan again" % (singular, asset))
+    problem = ownership_problem(ctx, rid, held, leaving, False)  # plan made these checks too; an asset, a folder or an owner may have changed since
+    if problem and problem[0] == "unread":
+        return ctx.read_failed(rid, problem[1], problem[2])
+    if problem and problem[0] == "incomplete":  # not a stop: a later run that gets the whole answer goes on
+        return ctx.halt(rid, "%s, so the delete was not sent" % problem[1], False)
+    if problem:
+        return ctx.move(rid, "stopped", problem[1])
     if ctx.write(rid, "delete_user", "delete_submitted") is None:
         return
     ctx.move(rid, "delete_submitted")
 
 
+def ownership_problem(ctx, rid, held, leaving, planning):
+    """What deleting the user would leave without an owner, or None. It makes the assessment's asset searches and the folder search, then
+    searches what the user owns with others and reads the permissions of each one the receiver does not hold. Reads only: plan runs it
+    before anyone approves, and apply runs it again before the delete. `held` holds the "<key>/<ID>" the receiver holds (at plan: the
+    listed assets that exist, which apply grants it); `leaving` holds the ARNs of the users the plan deletes. The answer is ("stop",
+    why), ("unread", what, error) for a read that failed, or ("incomplete", why) for an answer that is not whole; the caller refuses,
+    stops or halts with it. `planning` picks the words: at plan nothing was sent."""
+    kept = "" if planning else "it was not deleted, the grants already made stay; "
+    for key, _, _, collection, id_field in SEARCHES:  # an asset the plan did not list would lose its owner with the user
+        found, problem = search(ctx, rid, "search_%s" % key.lower(), "the user's %s" % key, key, collection, id_field)
+        if problem:
+            return problem
+        # compared with the grants made, not with the plan: an asset read as gone (at plan, at its grant or just before the delete) but
+        # still found is not one the receiver holds, so the two answers disagree: plan refuses the user; apply stops the run for good
+        # (`stopped`, nothing deleted), and a new plan is needed
+        unlisted = [asset for asset in found if "%s/%s" % (key, asset) not in held]  # every folder: `held` holds none
+        if unlisted and key == "folders":
+            return "stop", ("the user is the sole owner of folder %s, which the fixer does not hand over; %sgive the folder another owner, then "
+                            "assess and plan again" % (", ".join(unlisted), kept))
+        if unlisted and planning:
+            return "stop", ("the search of the user's %s found %s, which the receiver would not be granted: the finding does not list it, or "
+                            "AWS read it as gone; assess and plan again" % (key, ", ".join(unlisted)))
+        if unlisted:
+            return "stop", "the user now owns %s %s, which the receiver was not granted; %sassess and plan again" % (key, ", ".join(unlisted), kept)
+    shared = []  # what the user owns, with others too, that the receiver does not: every search is read whole before any of it
+    for key, singular, _, collection, id_field, kind in OWNED:
+        found, problem = search(ctx, rid, "owned_%s" % key.lower(), "every %s the user owns" % singular, key, collection, id_field)
+        if problem:
+            return problem
+        shared += [(singular, kind, asset) for asset in found if "%s/%s" % (key, asset) not in held]
+    for singular, kind, asset in shared:  # its other owners may all be users this plan deletes
+        permissions, error = read_owned(ctx, rid, kind, asset)
+        if error:
+            return "unread", "the permissions of %s %s" % (singular, asset), error
+        if permissions is not None and not any(
+                isinstance(item, dict) and item.get("Principal") not in leaving and isinstance(item.get("Actions"), list)
+                and "quicksight:Update%sPermissions" % kind in item["Actions"] for item in permissions):
+            who = "users this plan command names (each counts as deleted, also one the plan refuses)" if planning else "users this plan deletes"
+            return "stop", ("%s %s has no owner but %s, so it would be left without one; %sgive it another owner, then assess and plan again" % (
+                singular, asset, who, "" if planning else "the user was not deleted, the grants already made stay; "))
+    return None
+
+
 def search(ctx, rid, step_id, what, key, collection, id_field):
-    """The IDs a search before the delete found, or None when the run halted: an answer that is not complete is never "no assets"."""
+    """One search of the user's assets: (the IDs it found, None), or (None, why not): ("unread", what, error) for a read that failed,
+    ("incomplete", why) for an answer that is not whole, which is never "no assets". It halts and records nothing, so plan can use it."""
     record = ctx.call(step_id, rid)
     if key == "folders" and record.get("error", {}).get("code") == "UnsupportedUserEditionException":
-        return []  # folders are an Enterprise edition feature: an edition without them has no folder that would lose its owner
+        return [], None  # folders are an Enterprise edition feature: an edition without them has no folder that would lose its owner
     if "error" in record:
-        return ctx.read_failed(rid, what, "%s: %s" % (record["error"]["code"], record["error"]["message"]))
+        return None, ("unread", what, "%s: %s" % (record["error"]["code"], record["error"]["message"]))
     if record["output"].get("NextToken"):
-        return ctx.halt(rid, "the search of %s did not return every page, so the delete was not sent" % what, False)
+        return None, ("incomplete", "the search of %s did not return every page" % what)
     if not isinstance(record["output"].get(collection), list):  # never read as "no assets": the assessment refuses such an answer too
-        return ctx.halt(rid, "the search of %s answered without %s, so the delete was not sent" % (what, collection), False)
+        return None, ("incomplete", "the search of %s answered without %s" % (what, collection))
     if not all(isinstance(item, dict) and item.get(id_field) for item in record["output"][collection]):  # an asset it cannot name
-        return ctx.halt(rid, "the search of %s answered with an item without its %s, so the delete was not sent" % (what, id_field), False)
-    return sorted(item[id_field] for item in record["output"][collection] if key != "analyses" or item.get("Status") != "DELETED")
+        return None, ("incomplete", "the search of %s answered with an item without its %s" % (what, id_field))
+    return sorted(item[id_field] for item in record["output"][collection] if key != "analyses" or item.get("Status") != "DELETED"), None
 
 
 def handle_delete_submitted(ctx, rid, entry, rec):

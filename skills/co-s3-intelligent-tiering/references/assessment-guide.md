@@ -115,7 +115,7 @@ A `public_prices` run over a regional listing of four buckets, as `scripts/asses
   "schema_version": "1.0",
   "skill": {
     "id": "co-s3-intelligent-tiering",
-    "revision": "0.8.2",
+    "revision": "0.8.3",
     "source_ref": null
   },
   "run": {

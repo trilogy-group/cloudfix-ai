@@ -2,7 +2,7 @@
 name: co-cloudfront-compression
 description: Assess which CloudFront distributions leave compression disabled on their cache behaviors, with the customer's own AWS read access and the checks of CloudFix's finder. Use when asked which distributions should enable compression or whether one follows that cost best practice. Estimates the finder's own 65% model at list price, which CloudFix does not track. No CloudFix account, API or token is needed.
 metadata:
-  version: "0.7.2"
+  version: "0.7.3"
 ---
 
 # Assess CloudFront compression

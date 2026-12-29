@@ -11,7 +11,8 @@ Every command but guide prints one JSON line. Exit 0: done. Exit 3: in progress,
 # HANDLERS (one per state), status_resource, cleanup_resource and next_action.
 # A plan entry may carry `confirm_name` (apply needs it typed back as --confirm-name) and `confirmations` ({option: why}: apply needs
 # each option, one of APPLY_OPTIONS). A step may carry `iam` (the IAM actions of a write), `manual` (a step only a person runs) and `kinds`
-# (the plan lists it only for an entry whose `variant` is one of them; the guide lists every step).
+# (the plan lists it only for an entry whose `variant` is one of them; the guide lists every step). A step's text can name another step as
+# `{step:<id>}`: the guide shows its number.
 import argparse
 import datetime
 import errno
@@ -42,6 +43,13 @@ LOST_CODES = ("CLIError",)  # no answer from AWS (a timeout, a dropped connectio
 SERVER_ERRORS = ("InternalError", "InternalFailure", "InternalFailureException", "ServiceUnavailable", "Unavailable", "RequestTimeout",
                  "RequestTimeoutException")  # AWS may have acted
 NOT_SENT = "CLINotSent"  # the AWS CLI stopped before sending (bad parameters, configuration or credentials): nothing reached AWS
+CREDENTIAL_CODES = ("ExpiredToken", "ExpiredTokenException", "RequestExpired", "InvalidClientTokenId", "UnrecognizedClientException", "AuthFailure",
+                    "InvalidAccessKeyId", "InvalidToken", "SignatureDoesNotMatch")  # AWS refused the credentials themselves, not a permission
+CREDENTIAL_TEXT = re.compile(  # the AWS CLI found, loaded or refreshed no usable credentials, so it signed and sent nothing; an expired SSO session exits 255
+    r"Unable to locate (?:credentials|authorization token)|Partial credentials found in|Error when retrieving (?:credentials|token) from|"
+    r"Error loading SSO Token|The SSO session associated with this profile|when resolving AWS credentials or|Error loading login session token|"
+    r"Your session has expired(?:\.| or credentials have changed)|Unable to (?:create or )?refresh login credentials|"
+    r"Error loading or redeeming a login authorization code|refreshed credentials are still expired")
 DENIED_CODES = ("UnauthorizedOperation", "AccessDenied", "AccessDeniedException")
 TRANSIENT_CODES = LOST_CODES + SERVER_ERRORS + ("RequestLimitExceeded", "Throttling", "ThrottlingException")  # NOT_SENT is not: credentials or parameters do not mend on a rerun
 API_REGIONS = {"global": "us-east-1"}  # a finding of a global service (CloudFront) is called in the Region its API signs in
@@ -61,6 +69,24 @@ def retry_later(code):
     """An error a later run may not get: no answer, a server error, a throttle, or the skill's RETRY_LATER. Any other code (a denial,
     a parameter AWS or the CLI rejects, missing credentials, a resource AWS does not know) gives the same answer on every run, so it is final."""
     return lost_code(code) or code in TRANSIENT_CODES or code in RETRY_LATER
+
+
+def credential_error(error):
+    """Whether a call's error (its record's `error`) says the credentials are missing, expired or not valid: the person fixes them, then the
+    same command works. A denied permission is not one."""
+    return error["code"] in CREDENTIAL_CODES or (error["code"] == NOT_SENT and bool(CREDENTIAL_TEXT.search(error["message"])))
+
+
+def unread(what, error, done="read"):
+    """A read of plan_resource that failed, as the entry's field: `credentials` when they stopped working, so every later read would fail the
+    same way and plan ends its checks; `unchecked` when a later run may answer it (a throttle, a server error, no answer), so plan writes
+    nothing and its next action is "plan again"; otherwise `refusal`, which sends the person to the proposal. An answer that lacks what was
+    read (EmptyAnswer) is a refusal, also where apply tries it again: nothing is approved yet, and the person looks. `error` is the call's
+    "CODE: message"; `done` is the verb of the reason."""
+    code, _, message = error.partition(": ")
+    if credential_error({"code": code, "message": message}):
+        return {"credentials": "the credentials stopped working during its check: %s" % error}
+    return {"unchecked" if retry_later(code) and code != "EmptyAnswer" else "refusal": "%s could not be %s: %s" % (what, done, error)}
 
 
 class UsageError(Exception):
@@ -144,7 +170,7 @@ def aws(service, operation, params, region, profile=None):
         json.dump(params, handle)
     command = ["aws", service, kebab(operation), "--cli-input-json", "file://" + handle.name, "--output", "json", "--no-cli-pager",
                "--region", region] + (["--profile", profile] if profile else [])
-    env = dict(os.environ, AWS_PAGER="")
+    env = dict(os.environ, AWS_PAGER="", AWS_CLI_ERROR_FORMAT="legacy")  # the error code below is read from the legacy text
     if write:
         env["AWS_MAX_ATTEMPTS"] = "1"  # the CLI's default of three attempts could send a write twice
     else:
@@ -168,8 +194,10 @@ def aws(service, operation, params, region, profile=None):
         record["output"] = output
     else:
         match = re.search(r"An error occurred \(([\w.]+)\) when calling the \w+ operation(?: \([^)]*\))?: (.*)", stderr, re.S)
-        # exit 252 (parameters) and 253 (configuration, credentials): the CLI stopped before it sent anything
-        code, message = (match.group(1), match.group(2).strip()) if match else (NOT_SENT if returncode in (252, 253) else "CLIError", stderr)
+        # exit 252 (parameters) and 253 (configuration, credentials): the CLI stopped before it sent anything. Exit 255 with a credential
+        # error too, but a read is tried again when the container's credential endpoint (CloudShell, ECS, EKS) gave no usable answer
+        unsent = returncode in (252, 253) or (returncode == 255 and CREDENTIAL_TEXT.search(stderr) and (write or "Error retrieving metadata" not in stderr))
+        code, message = (match.group(1), match.group(2).strip()) if match else (NOT_SENT if unsent else "CLIError", stderr)
         record["error"] = {"code": code, "message": message}
     CALLS.append(record)
     return record
@@ -212,8 +240,8 @@ def render(entry, values=None, dry_run=False):
     words = ["aws", entry["service"], kebab(entry["operation"])]
     for key, value in params.items():
         flag = "--" + kebab(key)
-        if value is True:
-            words.append(flag)
+        if isinstance(value, bool):  # the AWS CLI spells a false flag --no-<flag>
+            words.append(flag if value else "--no-" + flag[2:])
         elif isinstance(value, list) and value and all(isinstance(item, (str, int)) for item in value):
             words += [flag] + [shell_word(item) for item in value]
         elif isinstance(value, (dict, list)):
@@ -259,7 +287,8 @@ def guide_block():
         lines.append("")
     lines += ["## States and recovery", "", "| State | What it means | What to do |", "| --- | --- | --- |"]
     lines += ["| `%s` | %s | %s |" % (state, meaning, action) for state, (meaning, action) in RECOVERY.items()]
-    return "\n".join(lines) + "\n"
+    numbers = {entry["id"]: str(number) for number, entry in enumerate(STEPS, 1)}
+    return re.sub(r"\{step:(\w+)\}", lambda named: numbers[named.group(1)], "\n".join(lines) + "\n")
 
 
 def read_json(path, what):
@@ -398,6 +427,7 @@ class Context:
         self.entries = {entry[ID_KEY]: entry for entry in plan[RESOURCES_KEY]}
         self.halted, self.reasons, self.dry_runs, self.prior = {}, {}, set(), list((execution or {}).get("calls", []))
         self.first_call = len(CALLS)
+        self.recovery_saved = set()  # the resources whose recovery record this run saved
 
     def values(self, rid=None, **extra):
         values = {"region": self.region, "plan-id": self.plan["plan_id"]}
@@ -472,10 +502,12 @@ class Context:
 
     def keep_recovery(self, rid, saved):
         """Save what the resource's first write replaces, as a JSON file beside execution.json, before that write is sent. True once
-        saved (a resumed run keeps the first record: by then a write may have changed the resource); False when it cannot be saved,
-        with the resource halted as failed and nothing sent. With RECOVERY_RECORD set, write() sends nothing until this succeeded."""
+        saved; False when it cannot be saved, with the resource halted as failed and nothing sent. Once a write may have reached AWS, a
+        resumed run keeps the first record: the resource may no longer be what it was. Until then each run saves it again, so a run
+        that follows a refused write does not act with an earlier run's copy of the resource. With RECOVERY_RECORD set, write() sends
+        nothing until this succeeded."""
         rec = self.record(rid)
-        if rec.get("recovery"):
+        if rec.get("recovery") and resource_started(rec):
             return True
         safe = re.sub(r"[^\w.-]", "_", rid)  # an ID that needed changing gets a short hash of itself, so two IDs never share a file
         path = os.path.join(os.path.dirname(self.path), "recovery-%s.json" % (
@@ -488,8 +520,15 @@ class Context:
             self.halt(rid, "the recovery record %s could not be saved (%s), so nothing was sent" % (path, fault), False)
             return False
         rec["recovery"] = {"path": path, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "saved_at": moment}
+        self.recovery_saved.add(rid)
         self.save()
         return True
+
+    def recovery_stale(self, rid):
+        """Whether an earlier run saved the resource's recovery record and no write may have reached AWS since: the resource may have
+        changed, so a handler of a state reached without a write reads it and saves the record again before it sends one."""
+        rec = self.record(rid)
+        return bool(rec.get("recovery")) and not resource_started(rec) and rid not in self.recovery_saved
 
     def expired(self, rid, rec):
         """Whether the plan expired before this resource's first write; the resource is then stopped. Asked at each resource's first
@@ -625,8 +664,10 @@ def cmd_plan(args):
     identity = ctx.call("account")
     plan["caller_identity"] = identity.get("output") or identity.get("error")
     general, unchecked = None, {}  # unchecked: the resources a read could not check; then no plan is written
+    later = True  # whether a later run may get the answers that are missing; if not, the person fixes the credentials first
     if "error" in identity:
         unchecked = {rid: "the account could not be checked: %s" % identity["error"]["code"] for rid in ids}
+        later = retry_later(identity["error"]["code"])
     elif identity["output"].get("Account") != assessment["account"]:
         general = "the credentials are for account %s; the finding is for account %s" % (identity["output"].get("Account"), assessment["account"])
     elif region not in assessment["regions"]:
@@ -643,6 +684,9 @@ def cmd_plan(args):
         else:
             ctx.entries[rid] = {ID_KEY: rid}  # what the live check's reads need: the resource's ID
             entry = dict(plan_resource(ctx, finding, rid), **{ID_KEY: rid})
+            if entry.get("credentials"):  # every later read would fail the same way
+                unchecked[rid], later = entry["credentials"], False
+                break
             entry.setdefault("refusal", None)
             if entry.get("unchecked"):  # plan_resource's why, for a read a later run may answer (a throttle, a server error)
                 unchecked[rid] = entry["unchecked"]
@@ -652,11 +696,9 @@ def cmd_plan(args):
             if not s.get("manual") and (not s.get("kinds") or entry.get("variant") in s["kinds"])]
         plan[RESOURCES_KEY].append(entry)
     if unchecked:  # a plan that checked only some resources is not one to approve: nothing is written, and the same --out stays usable
-        account = "error" in identity
-        later = not account or retry_later(identity["error"]["code"])
         rows = [{ID_KEY: rid, "state": "not_checked" if rid in unchecked else "not_planned", "reason": unchecked.get(rid),
                  "next_action": PLAN_AGAIN if later else "fix the credentials, then run plan again with the same command; nothing was written"} for rid in ids]
-        reason = (unchecked[ids[0]] if account else "; ".join("%s: %s" % (rid, unchecked[rid]) for rid in ids if rid in unchecked)) + "; nothing was written"
+        reason = (unchecked[ids[0]] if "error" in identity else "; ".join("%s: %s" % (rid, unchecked[rid]) for rid in ids if rid in unchecked)) + "; nothing was written"
         return emit("plan", "in_progress" if later else "failed", rows, None, None, reason, {"plan": None})
     plan["calls"] = CALLS[ctx.first_call:]
     path = os.path.join(out, "plan.json")
@@ -1061,7 +1103,7 @@ CLOCK_SKEW = datetime.timedelta(minutes=5)  # a finding dated later than now by 
 PLAN_OPTIONS = APPLY_OPTIONS = ()
 MULTI_AZ_ENGINES = ("mysql", "postgres")  # a Multi-AZ DB cluster: DeleteDBCluster deletes its instances with it
 BUSY_STATUSES = ("backing-up", "backtracking", "configuring-enhanced-monitoring", "configuring-iam-database-auth", "configuring-log-exports",
-                 "failing-over", "maintenance", "modifying", "rebooting", "resetting-master-credentials", "storage-optimization",
+                 "failing-over", "maintenance", "modifying", "rebooting", "resetting-master-credentials", "starting", "storage-optimization",
                  "upgrading")  # AWS returns the database to available on its own: before the first write, apply waits instead of stopping
 BASE_TAGS = [{"Key": "cloudfix-ai:fixer", "Value": FIXER_ID}, {"Key": "cloudfix-ai:originalResourceId", "Value": "<database-arn>"},
              {"Key": "cloudfix-ai:planId", "Value": "<plan-id>"}, {"Key": "cloudfix-ai:executionDate", "Value": "<execution-date>"}]
@@ -1114,11 +1156,15 @@ STEPS = (
      "recovery": "nothing is deleted yet. A lost answer: do not send it again; step 3 shows whether AWS made the snapshot."},
     {"id": "delete_instance", "kinds": ["instance"], "title": "Delete the instance with a final snapshot", "when": "apply, for an instance that is not a read replica, "
      "with the identifier typed back", "service": "rds", "operation": "DeleteDBInstance",
-     "params": {"DBInstanceIdentifier": "<instance-id>", "FinalDBSnapshotIdentifier": "<snapshot-id>"}, "iam": ["rds:DeleteDBInstance", "rds:CreateDBSnapshot"],
-     "check": "it answers with the `DBInstance` in `deleting`. AWS cannot undo it: a database restored from the snapshot is a new instance.",
+     "params": {"DBInstanceIdentifier": "<instance-id>", "FinalDBSnapshotIdentifier": "<snapshot-id>", "DeleteAutomatedBackups": False},
+     "iam": ["rds:DeleteDBInstance", "rds:CreateDBSnapshot"],
+     "check": "it answers with the `DBInstance` in `deleting`. AWS cannot undo it: a database restored from the snapshot is a new instance. "
+              "`--no-delete-automated-backups` keeps the instance's automated backups until their retention period ends: without it AWS "
+              "deletes them with the instance, and a final snapshot that then fails leaves nothing to restore from.",
      "permission": "`rds:DeleteDBInstance`, and `rds:CreateDBSnapshot` for the final snapshot",
-     "recovery": "`InvalidDBInstanceState`: nothing changed; run it again once the instance is `available`. A lost answer: do not send it "
-                 "again; step 2 shows whether the instance is `deleting` or gone."},
+     "recovery": "`InvalidDBInstanceState`: nothing changed; run it again once the instance is `available`. "
+                 "`DBInstanceAutomatedBackupQuotaExceeded`: nothing changed; delete a retained automated backup that is not needed, then run "
+                 "it again. A lost answer: do not send it again; step {step:instance} shows whether the instance is `deleting` or gone."},
     {"id": "delete_replica", "kinds": ["replica"], "title": "Delete the read replica", "when": "apply, for a read replica, once its snapshot is available, with the "
      "identifier typed back", "service": "rds", "operation": "DeleteDBInstance",
      "params": {"DBInstanceIdentifier": "<instance-id>", "SkipFinalSnapshot": True},
@@ -1161,15 +1207,29 @@ STEPS = (
      "permission": "`rds:DeleteDBInstance`",
      "recovery": "the cluster and its data stay until the cluster's delete. A lost answer: step 10 shows whether the member is `deleting` or gone; "
                  "a member still `available` a few minutes later did not get it, and its delete is sent again."},
-    {"id": "delete_cluster", "kinds": ["aurora", "multi_az"], "title": "Delete the cluster with a final snapshot", "when": "apply, once an Aurora cluster has no member, or at once "
-     "for a Multi-AZ DB cluster, with the identifier typed back", "service": "rds", "operation": "DeleteDBCluster",
+    {"id": "delete_cluster", "kinds": ["aurora"], "title": "Delete the Aurora cluster with a final snapshot", "when": "apply, once an Aurora cluster has no "
+     "member, with the identifier typed back", "service": "rds", "operation": "DeleteDBCluster",
+     "params": {"DBClusterIdentifier": "<cluster-id>", "FinalDBSnapshotIdentifier": "<snapshot-id>", "DeleteAutomatedBackups": False},
+     "iam": ["rds:DeleteDBCluster", "rds:CreateDBClusterSnapshot"],
+     "check": "it answers with the `DBCluster` in `deleting`. AWS cannot undo it: a "
+              "cluster restored from the snapshot is a new cluster. `--no-delete-automated-backups` keeps the cluster's automated backups "
+              "until their retention period ends: without it AWS deletes them with the cluster, and a final snapshot that then fails "
+              "leaves nothing to restore from.",
+     "permission": "`rds:DeleteDBCluster`, and `rds:CreateDBClusterSnapshot` for the final snapshot",
+     "recovery": "`InvalidDBClusterStateFault`: nothing changed; run it again once the cluster is `available`. "
+                 "`DBClusterAutomatedBackupQuotaExceededFault`: nothing changed; delete a retained automated backup that is not needed, then "
+                 "run it again. A lost answer: do not send it again; step {step:wait_cluster_deleted} shows whether the cluster is `deleting` or "
+                 "gone."},
+    {"id": "delete_multi_az_cluster", "kinds": ["multi_az"], "title": "Delete the Multi-AZ DB cluster with a final snapshot", "when": "apply, for a Multi-AZ DB "
+     "cluster, with the identifier typed back", "service": "rds", "operation": "DeleteDBCluster",
      "params": {"DBClusterIdentifier": "<cluster-id>", "FinalDBSnapshotIdentifier": "<snapshot-id>"},
      "iam": ["rds:DeleteDBCluster", "rds:CreateDBClusterSnapshot"],
-     "check": "it answers with the `DBCluster` in `deleting`. A Multi-AZ DB cluster's instances are deleted with it. AWS cannot undo it: a "
-              "cluster restored from the snapshot is a new cluster.",
+     "check": "it answers with the `DBCluster` in `deleting`. The cluster's instances are deleted with it. AWS cannot undo it: a cluster "
+              "restored from the snapshot is a new cluster. AWS does not retain the automated backups of a Multi-AZ DB cluster: they go with "
+              "it, and a final snapshot that then fails leaves nothing to restore from.",
      "permission": "`rds:DeleteDBCluster`, and `rds:CreateDBClusterSnapshot` for the final snapshot",
      "recovery": "`InvalidDBClusterStateFault`: nothing changed; run it again once the cluster is `available`. A lost answer: do not send it "
-                 "again; step 14 shows whether the cluster is `deleting` or gone."},
+                 "again; step {step:wait_cluster_deleted} shows whether the cluster is `deleting` or gone."},
     {"id": "wait_cluster_deleted", "kinds": ["aurora", "multi_az"], "title": "Wait for the cluster's delete", "when": "a cluster finding: apply, every 15 seconds", "service": "rds",
      "operation": "DescribeDBClusters", "params": {"DBClusterIdentifier": "<cluster-id>"},
      "check": "`DBClusterNotFoundFault`: the cluster is gone; a cluster with another `DbClusterResourceId` than the plan recorded is a new "
@@ -1182,6 +1242,9 @@ STEPS = (
               "and zone.", "permission": "`rds:AddTagsToResource`",
      "recovery": "the delete is done; only the tags are missing. Sending it again is safe."},
 )
+CREATE_MEMBER = ("aws rds create-db-instance --db-instance-identifier <member-id> --db-cluster-identifier <cluster-id> --engine <engine> "
+                 "--db-instance-class <instance-class> --region <region>")  # adds one saved member to a cluster; a person runs it
+SCALING_FLAG = "--serverless-v2-scaling-configuration MinCapacity=<min-capacity>,MaxCapacity=<max-capacity>"
 RECOVERY = {
     "planned": ("Approved, nothing sent yet; or the database was busy (`backing-up`, `modifying`), or AWS refused the first write, so nothing "
                 "changed.", "Run `apply` again."),
@@ -1192,8 +1255,7 @@ RECOVERY = {
                          "deleting, then waits until none is left."),
     "members_deleted": ("The Aurora cluster has no member left; the cluster and its data are unchanged.",
                         "Run `apply` again: it checks the cluster and deletes it with a final snapshot. To keep it instead, add an instance to it, "
-                        "with a member's saved values from the recovery record: `aws rds create-db-instance --db-instance-identifier <member-id> "
-                        "--db-cluster-identifier <cluster-id> --engine <engine> --db-instance-class <instance-class> --region <region>`."),
+                        "with a member's saved values from the recovery record: `" + CREATE_MEMBER + "`."),
     "delete_submitted": ("The delete was sent; AWS takes the final snapshot and deletes the database.", "Run `apply` again: it waits for both."),
     "deleted": ("The database is gone and its final snapshot is available, not yet tagged.", "Run `apply` again: it tags the snapshot."),
     "verified": ("The database is deleted. Its final snapshot, tagged with the saved configuration, and the recovery record are the recovery point.",
@@ -1201,21 +1263,26 @@ RECOVERY = {
                  "with the saved values from the recovery record. An instance: `aws rds restore-db-instance-from-db-snapshot "
                  "--db-instance-identifier <instance-id> --db-snapshot-identifier <snapshot-id> --db-instance-class <instance-class> --region "
                  "<region>`. A cluster: `aws rds restore-db-cluster-from-snapshot --db-cluster-identifier <cluster-id> --snapshot-identifier "
-                 "<snapshot-id> --engine <engine> --region <region>` (with a `db.serverless` member, add `--serverless-v2-scaling-configuration "
-                 "MinCapacity=<min-capacity>,MaxCapacity=<max-capacity>`: without it AWS refuses that member), then for each Aurora member `aws rds create-db-instance "
-                 "--db-instance-identifier <member-id> --db-cluster-identifier <cluster-id> --engine <engine> --db-instance-class "
-                 "<instance-class> --region <region>`. Add the saved subnet group, security groups and parameter group with their flags "
+                 "<snapshot-id> --engine <engine> --region <region>` (with a `db.serverless` member, add `" + SCALING_FLAG + "`: without it "
+                 "AWS refuses that member), then for each Aurora member `" + CREATE_MEMBER + "`. Add the saved subnet group, security groups "
+                 "and parameter group with their flags "
                  "(a Multi-AZ DB cluster also needs `--db-cluster-instance-class` and its storage). It is a new database with a new endpoint. "
                  "Delete the snapshot yourself only once it is not needed."),
     "failed": ("A write's answer was lost and AWS shows no sign of it, or AWS failed a step. Read `reason`.",
-               "Run `status`, then assess and plan again. Nothing is sent again from this record."),
+               "If the database is gone and its final snapshot is missing or failed, `reason` has the restore command from its kept automated "
+               "backups, if any: run it before their retention period ends, with the saved subnet group, security groups and parameter group, "
+               "and for an instance the option group (`--option-group-name`, from the recovery record's `instance.OptionGroupMemberships`). "
+               "A restored Aurora cluster has no instance: then create each saved member with the `create-db-instance` command `reason` "
+               "gives, or nothing can connect to it. Otherwise run `status`, then assess and plan again. Nothing is sent "
+               "again from this record."),
     "stopped": ("Before the first delete, the database or the finding's age changed since the plan, a snapshot with the plan's name already "
                 "existed, or the plan expired before anything was sent for it, so nothing was deleted. A read replica's snapshot taken before the stop is kept, and billed: `reason` names it.",
                 "Run `status`, then assess and plan again. Delete a kept replica snapshot yourself once it is not needed: `aws rds "
                 "delete-db-snapshot --db-snapshot-identifier <snapshot-id> --region <region>`."),
 }
 CLEANUP_BY_DATE = False  # `cleanup` removes nothing, so a retention date has no use
-CLEANUP_NOTE = ("The final snapshot is the only copy of the deleted database: the fixer keeps it, and `cleanup` deletes nothing. It is billed "
+CLEANUP_NOTE = ("The final snapshot is the lasting copy of the deleted database (the automated backups AWS keeps, none for a Multi-AZ DB "
+                "cluster, expire with their retention period): the fixer keeps it, and `cleanup` deletes nothing. It is billed "
                 "until you delete it yourself, once the database is surely not needed: `aws rds delete-db-snapshot --db-snapshot-identifier "
                 "<snapshot-id> --region <region>` for an instance, `aws rds delete-db-cluster-snapshot --db-cluster-snapshot-identifier "
                 "<snapshot-id> --region <region>` for a cluster.")
@@ -1292,7 +1359,8 @@ def instance_current(live):
     return {"arn": live.get("DBInstanceArn"), "status": live.get("DBInstanceStatus"), "deletion_protection": live.get("DeletionProtection"),
             "cluster": live.get("DBClusterIdentifier"), "replica_of": live.get("ReadReplicaSourceDBInstanceIdentifier"),
             "replicas": sorted(listed(live, "ReadReplicaDBInstanceIdentifiers") + listed(live, "ReadReplicaDBClusterIdentifiers")),
-            "config": instance_config(live), "tags": tags_of(live), "resource_id": live.get("DbiResourceId")}
+            "config": instance_config(live), "tags": tags_of(live), "resource_id": live.get("DbiResourceId"),
+            "backup_retention": live.get("BackupRetentionPeriod")}
 
 
 def cluster_current(live, members=None):
@@ -1308,6 +1376,29 @@ def cluster_current(live, members=None):
 
 def aurora(entry):
     return str((entry.get("current") or {}).get("engine", "")).startswith("aurora-")
+
+
+def cli_refusal():
+    """Why no member may be deleted with the AWS CLI here, as (the problem, its remedy), or None when its DeleteDBCluster takes
+    DeleteAutomatedBackups, read locally from its input skeleton. An older CLI refuses the cluster's delete before sending it, which for an
+    Aurora cluster comes only after its members are gone; a skeleton that could not be read says nothing about the CLI's version. A module
+    function, so a replay test can set it."""
+    try:
+        done = subprocess.run(["aws", "rds", "delete-db-cluster", "--generate-cli-skeleton", "input"], capture_output=True, text=True, timeout=60,
+                              env=dict(os.environ, AWS_PAGER=""))
+        if done.returncode == 0:
+            parameters = json.loads(done.stdout)
+            if not isinstance(parameters, dict):
+                raise ValueError("not a JSON object")
+            return None if "DeleteAutomatedBackups" in parameters else (
+                "the AWS CLI here does not know DeleteDBCluster's DeleteAutomatedBackups, so it would refuse the cluster's delete once its "
+                "members are gone", "update the AWS CLI")
+        why = "the AWS CLI exited %d: %s" % (done.returncode, done.stderr.strip()[:300] or "no message")
+    except OSError as fault:
+        why = "the AWS CLI did not start: %s" % fault
+    except (subprocess.TimeoutExpired, ValueError) as fault:
+        why = "the AWS CLI gave no usable answer: %s" % fault
+    return "whether the AWS CLI here knows DeleteDBCluster's DeleteAutomatedBackups could not be checked (%s)" % why, "fix that"
 
 
 def read_one(ctx, rid, step_id, missing, key, **extra):
@@ -1465,23 +1556,23 @@ def plan_resource(ctx, finding, rid):
     if kind == "instance":
         live, error = read_instance(ctx, rid)
         if error:
-            return dict(entry, refusal="the instance could not be read: %s" % error)
+            return dict(entry, **unread("the instance", error))
         if live is not None:
             entry.update(current=instance_current(live), variant="replica" if live.get("ReadReplicaSourceDBInstanceIdentifier") else "instance")
         return dict(entry, refusal=instance_refusal(live, entry))
     live, error = read_cluster(ctx, rid)
     if error:
-        return dict(entry, refusal="the cluster could not be read: %s" % error)
+        return dict(entry, **unread("the cluster", error))
     refusal = cluster_refusal(live, entry)
     if refusal:
         return dict(entry, current=live and cluster_current(live), refusal=refusal)
     member_of, error = global_of(ctx, rid)
     if error or member_of:
-        return dict(entry, current=cluster_current(live), refusal="the global databases could not be read: %s" % error if error else
-                    "the cluster belongs to global database %s; remove it from the global database first" % member_of)
+        return dict(entry, current=cluster_current(live), **(unread("the global databases", error) if error else {
+            "refusal": "the cluster belongs to global database %s; remove it from the global database first" % member_of}))
     members, error = read_members(ctx, rid)
     if error:
-        return dict(entry, current=cluster_current(live), refusal="the cluster's members could not be read: %s" % error)
+        return dict(entry, current=cluster_current(live), **unread("the cluster's members", error))
     entry.update(current=cluster_current(live, members), variant="aurora" if str(live.get("Engine", "")).startswith("aurora-") else "multi_az")
     listed = sorted(m.get("DBInstanceIdentifier") for m in members)
     if listed != entry["current"]["members"]:
@@ -1496,6 +1587,59 @@ def saving_text(entry):
     costs = entry.get("estimate") or {}
     return ("an estimated saving of $%.2f a year (%s)" % (costs["annual_savings"], str(costs.get("basis", "")).replace("_", " "))
             if isinstance(costs.get("annual_savings"), (int, float)) else "no saving estimate in the finding")
+
+
+def backups_command(operation, params, current, region):
+    """The AWS CLI command `operation` on a database's automated backups; `params` names its resource ID `<resource-id>`, and an unknown one is
+    left for the person to fill in."""
+    return render({"service": "rds", "operation": operation, "params": params},
+                  {"resource-id": current.get("resource_id"), "region": region}).replace("<resource-id>", "<the database's resource ID>")
+
+
+def backups_text(entry, plan):
+    """What plan.md says of the database's automated backups. A read replica's go with it: its own snapshot is checked before the delete."""
+    current, variant = entry["current"], entry["variant"]
+    if variant == "replica":
+        return "Automated backups of the replica, if it has any, are deleted with it, as AWS does by default."
+    if current.get("backup_retention") == 0:  # a standalone instance may keep none; a cluster keeps at least 1 day
+        return "It has no automated backups (a backup retention of 0 days), so no point-in-time restore is possible: the final snapshot is its only copy."
+    if variant == "multi_az":
+        return ("Its automated backups are deleted with it: AWS does not retain them for a Multi-AZ DB cluster. The final snapshot is then its only "
+                "copy: if that snapshot fails, no point-in-time restore is possible.")
+    operation, parameter = (("DeleteDBClusterAutomatedBackup", "DbClusterResourceId") if variant == "aurora" else
+                            ("DeleteDBInstanceAutomatedBackup", "DbiResourceId"))
+    return ("Its automated backups are not deleted with it: AWS keeps them until their retention period ends, so a point-in-time restore "
+            "stays possible if the final snapshot fails. AWS can bill their storage until then; to delete them earlier: `%s`." % (
+                backups_command(operation, {parameter: "<resource-id>"}, current, plan["region"])))
+
+
+def backups_kept(rec):
+    return bool(rec.get("keep_backups_sent")) and rec.get("backup_retention") != 0
+
+
+def kept_backups_text(ctx, entry, rec):
+    """How to restore a deleted database whose final snapshot failed from the automated backups its delete kept, or None when none were:
+    its delete is not recorded as asking to keep them (delete_database; an earlier release never asked, so AWS deleted them), or a
+    retention of 0 days made none."""
+    if not backups_kept(rec):
+        return None
+    current = entry["current"]
+    if entry["kind"] == "cluster":
+        group_flag, option_group = "--db-cluster-parameter-group-name", ""
+        restore = backups_command("RestoreDBClusterToPointInTime", {
+            "SourceDbClusterResourceId": "<resource-id>", "DBClusterIdentifier": "<new-identifier>", "UseLatestRestorableTime": True}, current, ctx.region)
+        members = ("; with a `db.serverless` member, add `%s` too, from its `ServerlessV2MinCapacity` and `ServerlessV2MaxCapacity`: without it "
+                   "AWS refuses that member; the restored cluster has no instance, so nothing can connect to it until each member is created, once "
+                   "the cluster is `available`, with its saved values from the record's `member_configurations`: `%s`" % (
+                       SCALING_FLAG, fill(CREATE_MEMBER, {"cluster-id": "<new-identifier>", "engine": current["engine"], "region": ctx.region})))
+    else:
+        group_flag, option_group = "--db-parameter-group-name", ", and the option group (`--option-group-name`) from its `instance.OptionGroupMemberships`"
+        restore = backups_command("RestoreDBInstanceToPointInTime", {
+            "SourceDbiResourceId": "<resource-id>", "TargetDBInstanceIdentifier": "<new-identifier>", "UseLatestRestorableTime": True}, current, ctx.region)
+        members = ""
+    return ("the deleted database's automated backups are kept only until their retention period ends: before then, restore it under a new "
+            "identifier, adding the saved subnet group (`--db-subnet-group-name`), security groups (`--vpc-security-group-ids`) and parameter "
+            "group (`%s`) from the recovery record's `configuration`%s: `%s`%s" % (group_flag, option_group, restore, members))
 
 
 def describe_resource(entry, plan):
@@ -1513,18 +1657,21 @@ def describe_resource(entry, plan):
                             for m in current.get("member_configs") or []) or "no member"
         how = ("Its members are deleted first, then the cluster with final snapshot `%s`, which the run waits for; an Aurora member takes no "
                "snapshot of its own. AWS cannot dry-run the cluster's delete: make sure the credentials allow `rds:DeleteDBCluster` and "
-               "`rds:CreateDBClusterSnapshot` before approving, or the cluster is left with no instance until they do." % entry["snapshot_id"] if aurora(entry) else
+               "`rds:CreateDBClusterSnapshot`, and that the Region's quota of retained automated backups has room for this cluster's, before "
+               "approving. Otherwise AWS refuses that delete once the members are gone (for the quota, with "
+               "`DBClusterAutomatedBackupQuotaExceededFault`), and the cluster is left with no instance until that is "
+               "fixed and `apply` is run again." % entry["snapshot_id"] if aurora(entry) else
                "As a Multi-AZ DB cluster it is deleted with its instances by one DeleteDBCluster, with final snapshot `%s`, which the run "
                "waits for." % entry["snapshot_id"])
-        return "%s (%s %s cluster, members: %s) is deleted, for %s. %s Automated backups are deleted with the cluster, as AWS does by default.%s" % (
-            entry["name"], config.get("Engine"), config.get("EngineVersion"), members, saving_text(entry), how, common)
+        return "%s (%s %s cluster, members: %s) is deleted, for %s. %s %s%s" % (
+            entry["name"], config.get("Engine"), config.get("EngineVersion"), members, saving_text(entry), how, backups_text(entry, plan), common)
     config = current.get("config") or {}
     how = ("It is a read replica of %s, which takes no final snapshot, so snapshot `%s` is taken first and the replica is deleted only once "
            "it is available." % (current.get("replica_of"), entry["snapshot_id"]) if current.get("replica_of") else
            "It is deleted with final snapshot `%s`, which the run waits for." % entry["snapshot_id"])
-    return ("%s (%s %s, %s, %s GiB %s, %s) is deleted, for %s. %s Automated backups are deleted with the instance, as AWS does by default.%s" % (
+    return ("%s (%s %s, %s, %s GiB %s, %s) is deleted, for %s. %s %s%s" % (
         entry["name"], config.get("Engine"), config.get("EngineVersion"), config.get("DBInstanceClass"), config.get("AllocatedStorage"),
-        config.get("StorageType"), "Multi-AZ" if config.get("MultiAZ") else "Single-AZ", saving_text(entry), how, common))
+        config.get("StorageType"), "Multi-AZ" if config.get("MultiAZ") else "Single-AZ", saving_text(entry), how, backups_text(entry, plan), common))
 
 
 def status_resource(ctx, rid, entry, rec):
@@ -1551,7 +1698,7 @@ def status_resource(ctx, rid, entry, rec):
 
 
 def cleanup_resource(ctx, rid, entry, rec, approved):
-    """The final snapshot is the only copy of the deleted database: the fixer never deletes it."""
+    """The final snapshot is the lasting copy of the deleted database: the fixer never deletes it."""
     if rec.get("state") == "verified":  # nothing to delete, on every run: done, as next_action says
         return False, None
     if any(h["state"] == "snapshot_requested" for h in rec.get("history") or []):
@@ -1569,6 +1716,8 @@ def next_action(state, rec, execution, halted=None):
         return "nothing: already done"
     if state in ("planned", "not_started") and not execution and not halted:
         return "show plan.md and ask; on a yes with the identifier typed, run apply with the plan's SHA-256, the person's words and --confirm-name"
+    if state == "failed" and rec.get("kept_backups"):
+        return "check the snapshot; if it is not usable, %s; nothing more is sent from this plan" % rec["kept_backups"]
     if state in ("failed", "stopped"):
         return "run status, then assess and plan again; nothing more is sent from this plan"
     if state == "verified":
@@ -1581,13 +1730,17 @@ def next_action(state, rec, execution, halted=None):
 
 
 def cleanup_action(rec, execution):
-    return "nothing: the final snapshot is kept, and billed, until you delete it yourself; the fixer never deletes it"
+    # said on success too: a plan from an earlier release says the automated backups are deleted with the database
+    kept = ("; the automated backups are kept too, until their retention period ends, and AWS can bill their storage until then"
+            if backups_kept(rec) else "")
+    return "nothing: the final snapshot is kept, and billed, until you delete it yourself; the fixer never deletes it" + kept
 
 
 def differences(planned, live, keys):
-    """The recorded fields that differ; the resource ID too, when the plan recorded one: a database deleted and restored under the same
-    identifier has the same ARN, and may have the same configuration, but it is another database, which nobody approved to delete."""
-    keys = tuple(keys) + (("resource_id",) if planned.get("resource_id") else ())
+    """The fields the plan recorded (one from an earlier release records fewer) that differ; the resource ID too, when it recorded one: a
+    database deleted and restored under the same identifier has the same ARN, and may have the same configuration, but it is another
+    database, which nobody approved to delete."""
+    keys = tuple(key for key in keys if key in planned) + (("resource_id",) if planned.get("resource_id") else ())
     return ["%s %s, planned %s" % (key, json.dumps(live.get(key)), json.dumps(planned.get(key))) for key in keys if planned.get(key) != live.get(key)]
 
 
@@ -1621,8 +1774,8 @@ def check_before_write(ctx, rid, entry, rec):
             keys = ("arn", "status", "deletion_protection", "engine", "global", "replica_of", "replicas", "config", "tags", "members")
             changed = differences(entry["current"], cluster_current(seen), keys)
         else:
-            changed = differences(entry["current"], instance_current(seen),
-                                  ("arn", "status", "deletion_protection", "cluster", "replica_of", "replicas", "config", "tags"))
+            keys = ("arn", "status", "deletion_protection", "cluster", "replica_of", "replicas", "config", "tags", "backup_retention")
+            changed = differences(entry["current"], instance_current(seen), keys)
         refusal = "; ".join(changed) if changed else None
     if refusal:
         kept = ("; snapshot %s, taken before the stop, is kept and billed until you delete it" % entry["snapshot_id"]
@@ -1654,8 +1807,14 @@ def check_cluster_midway(ctx, rid, entry, rec):
     problem = cluster_refusal(live, entry) or ("member %s was added since the plan, so the fixer deletes no more and keeps the cluster" % ", ".join(added)
                                                if added else None)
     if not problem:
-        changed = differences(entry["current"], cluster_current(live), ("arn", "deletion_protection", "engine", "global", "replica_of", "replicas",
-                                                                         "config", "tags"))
+        # once a member is deleted, the engine version is left out: AWS can apply a minor version upgrade between two member deletes, and
+        # no rerun could then finish a cluster that already lost members; the snapshot's tags and the recovery record keep the version the
+        # plan saw. With no member deleted, nothing is lost by stopping, so the version is compared like any other setting.
+        planned, found = dict(entry["current"], config=dict(entry["current"]["config"])), cluster_current(live)
+        if rec.get("members_sent"):
+            for current in (planned, found):
+                current["config"].pop("EngineVersion", None)
+        changed = differences(planned, found, ("arn", "deletion_protection", "engine", "global", "replica_of", "replicas", "config", "tags"))
         problem = "; ".join(changed) if changed else None
     if problem:
         ctx.halt(rid, "%s%s; apply sends nothing more until this is resolved" % (problem, kept), False)
@@ -1663,31 +1822,44 @@ def check_cluster_midway(ctx, rid, entry, rec):
     return live
 
 
-def handle_planned(ctx, rid, entry, rec):
+def save_recovery(ctx, rid, entry, rec):
+    """Every check of a first write, then the database read and saved as the recovery record: True, or False when it stopped or halted.
+    The state is left as it is, so a wait keeps counting from when it began."""
     live = check_before_write(ctx, rid, entry, rec)
     if live is None:
-        return
+        return False
     snapshot, error = read_snapshot(ctx, rid, entry)  # a snapshot with the plan's name before the first write: not this run's
     if error:
-        return ctx.read_failed(rid, "the snapshot", error)
+        ctx.read_failed(rid, "the snapshot", error)
+        return False
     if entry["kind"] == "cluster":
         members, error = read_members(ctx, rid)
         if error:
-            return ctx.read_failed(rid, "the cluster's members", error)
+            ctx.read_failed(rid, "the cluster's members", error)
+            return False
         listed = sorted(m.get("DBInstanceIdentifier") for m in members)
         expected = sorted(m.get("DBInstanceIdentifier") for m in live.get("DBClusterMembers") or [])
         if listed != expected or not all(m.get("DBInstanceClass") for m in members):
-            return ctx.halt(rid, "the members read (%s) do not match the cluster's members (%s), or a class is missing, so the recovery record "
-                                 "would be incomplete; nothing was sent, run apply again" % (", ".join(listed) or "none", ", ".join(expected) or "none"), False)
+            ctx.halt(rid, "the members read (%s) do not match the cluster's members (%s), or a class is missing, so the recovery record "
+                          "would be incomplete; nothing was sent, run apply again" % (", ".join(listed) or "none", ", ".join(expected) or "none"), False)
+            return False
         saved = {"cluster": live, "members": members, "configuration": cluster_config(live), "member_configurations": member_configs(live, members),
                  "snapshot_id": entry["snapshot_id"]}
     else:
+        rec["backup_retention"] = live.get("BackupRetentionPeriod")  # a plan from an earlier release does not record it
         saved = {"instance": live, "configuration": instance_config(live), "snapshot_id": entry["snapshot_id"]}
     if not ctx.keep_recovery(rid, saved):
-        return
+        return False
     if snapshot is not None:  # not this run's: a write of this run is recorded as `sending` before it goes out
-        return ctx.move(rid, "stopped", "snapshot %s already exists before %s was sent; nothing was deleted, plan again" % (
+        ctx.move(rid, "stopped", "snapshot %s already exists before %s was sent; nothing was deleted, plan again" % (
             entry["snapshot_id"], "the replica's snapshot" if entry["current"].get("replica_of") else "the delete"))
+        return False
+    return True
+
+
+def handle_planned(ctx, rid, entry, rec):
+    if not save_recovery(ctx, rid, entry, rec):
+        return
     if entry["kind"] == "instance" and entry["current"]["replica_of"]:
         if ctx.write(rid, "replica_snapshot", "snapshot_requested") is None:
             return
@@ -1698,7 +1870,10 @@ def handle_planned(ctx, rid, entry, rec):
 
 
 def delete_database(ctx, rid, entry):
-    if ctx.write(rid, "delete_cluster" if entry["kind"] == "cluster" else "delete_instance", "delete_submitted") is None:
+    step_id = {"instance": "delete_instance", "aurora": "delete_cluster", "multi_az": "delete_multi_az_cluster"}[entry["variant"]]
+    # set before the write, which saves it, so a lost answer or a killed run still knows what the delete asked for
+    ctx.record(rid)["keep_backups_sent"] = step(step_id)["params"].get("DeleteAutomatedBackups") is False
+    if ctx.write(rid, step_id, "delete_submitted") is None:
         return
     ctx.move(rid, "delete_submitted")
 
@@ -1751,6 +1926,10 @@ def handle_snapshot_completed(ctx, rid, entry, rec):
 
 def handle_members_deleting(ctx, rid, entry, rec):
     """Delete each member of the Aurora cluster once: a member AWS shows `deleting`, or no longer lists, is never sent again."""
+    # an earlier run saved the recovery record and deleted nothing: check, read and save the cluster again, in this state, so the
+    # WAIT_LIMIT of a member that never becomes available still counts from the first run that waited for it
+    if ctx.recovery_stale(rid) and not save_recovery(ctx, rid, entry, rec):
+        return
     members, error = read_members(ctx, rid)
     if error:
         return ctx.read_failed(rid, "the cluster's members", error)
@@ -1791,9 +1970,17 @@ def handle_members_deleting(ctx, rid, entry, rec):
         return waited_too_long(ctx, rid, rec, "member %s is still deleting; members already deleted: %s; the cluster and its data are kept" % (
             ", ".join(left), ", ".join(rec["members_sent"]) or "none"))
     started = rec["members_sent"] or rec.get("member_pending")
-    if (check_cluster_midway if started else check_before_write)(ctx, rid, entry, rec) is None:  # nothing deleted yet: every check of a first write
+    live = (check_cluster_midway if started else check_before_write)(ctx, rid, entry, rec)  # nothing deleted yet: every check of a first write
+    if live is None:
         return
-    for name in unsent:
+    refusal = cli_refusal()
+    if refusal:
+        problem, remedy = refusal
+        return ctx.halt(rid, "%s; nothing was sent; members already deleted: %s; the cluster and its data are kept; %s, then run apply again" % (
+            problem, ", ".join(rec["members_sent"]) or "none", remedy), False)
+    # the writer as the cluster lists it now, not as planned: after a failover since the plan, the planned writer is a reader
+    writers = {m.get("DBInstanceIdentifier") for m in live.get("DBClusterMembers") or [] if m.get("IsClusterWriter")}
+    for name in sorted(unsent, key=lambda member: member in writers):  # readers first: a writer deleted before them makes Aurora fail over
         if status[name] != "available":
             return ctx.halt(rid, "member %s is %s, not available; members already deleted: %s; run apply again once it is available" % (
                 name, status[name], ", ".join(rec["members_sent"]) or "none"), True)
@@ -1809,6 +1996,10 @@ def handle_members_deleting(ctx, rid, entry, rec):
 
 
 def handle_members_deleted(ctx, rid, entry, rec):
+    # no member deleted, and an earlier run saved the recovery record but sent nothing that reached AWS (the cluster's delete was
+    # refused, or the run halted before it): the cluster's delete is still the first write, so check, read and save the cluster again
+    if ctx.recovery_stale(rid) and not save_recovery(ctx, rid, entry, rec):
+        return
     live = check_cluster_midway(ctx, rid, entry, rec)
     if live is None:
         return
@@ -1852,15 +2043,21 @@ def handle_delete_submitted(ctx, rid, entry, rec):
     if snapshot is None:
         if since(rec, rec["gone_at"]) < RECONCILE_GRACE:
             return
-        return ctx.move(rid, "failed", "the %s is gone but its snapshot %s is not there; check the account's snapshots now" % (entry["kind"], entry["snapshot_id"]))
+        return snapshot_lost(ctx, rid, entry, "the %s is gone but its snapshot %s is not there; check the account's snapshots now" % (entry["kind"], entry["snapshot_id"]))
     if snapshot.get("Status") == "available":
         rec.pop("answer_lost", None)
         ctx.move(rid, "deleted", replaced_text(entry, rec), snapshot_arn=snapshot.get("DBClusterSnapshotArn" if cluster else "DBSnapshotArn"),
                  snapshot_tags=tags_of(snapshot))
     elif snapshot.get("Status") in ("failed", "incompatible-restore", "incompatible-parameters"):
-        ctx.move(rid, "failed", "the %s is gone and its snapshot %s is %s; check it now" % (entry["kind"], entry["snapshot_id"], snapshot.get("Status")))
+        snapshot_lost(ctx, rid, entry, "the %s is gone and its snapshot %s is %s; check it now" % (entry["kind"], entry["snapshot_id"], snapshot.get("Status")))
     else:
         waited_too_long(ctx, rid, rec, "the %s is gone and its snapshot %s is %s, not available" % (entry["kind"], entry["snapshot_id"], snapshot.get("Status")))
+
+
+def snapshot_lost(ctx, rid, entry, reason):
+    """The database is gone and its final snapshot is not usable: failed, naming the automated backups when the delete kept them."""
+    kept = kept_backups_text(ctx, entry, ctx.record(rid))
+    ctx.move(rid, "failed", "%s; %s" % (reason, kept) if kept else reason, **({"kept_backups": kept} if kept else {}))
 
 
 def replaced_text(entry, rec):

@@ -2,7 +2,7 @@
 name: co-ebs-unattached
 description: Assess unattached (available) EBS volumes with the customer's own read access, using the checks and cost arithmetic of CloudFix's UnusedEBSVolumes finder. Use when asked which detached volumes can be snapshotted and deleted, or what removing one would save, without a CloudFix account, token or API.
 metadata:
-  version: "0.6.3"
+  version: "0.6.4"
 ---
 
 # Assess unattached EBS volumes

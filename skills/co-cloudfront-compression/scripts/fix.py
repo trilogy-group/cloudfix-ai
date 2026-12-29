@@ -11,7 +11,8 @@ Every command but guide prints one JSON line. Exit 0: done. Exit 3: in progress,
 # HANDLERS (one per state), status_resource, cleanup_resource and next_action.
 # A plan entry may carry `confirm_name` (apply needs it typed back as --confirm-name) and `confirmations` ({option: why}: apply needs
 # each option, one of APPLY_OPTIONS). A step may carry `iam` (the IAM actions of a write), `manual` (a step only a person runs) and `kinds`
-# (the plan lists it only for an entry whose `variant` is one of them; the guide lists every step).
+# (the plan lists it only for an entry whose `variant` is one of them; the guide lists every step). A step's text can name another step as
+# `{step:<id>}`: the guide shows its number.
 import argparse
 import datetime
 import errno
@@ -42,6 +43,13 @@ LOST_CODES = ("CLIError",)  # no answer from AWS (a timeout, a dropped connectio
 SERVER_ERRORS = ("InternalError", "InternalFailure", "InternalFailureException", "ServiceUnavailable", "Unavailable", "RequestTimeout",
                  "RequestTimeoutException")  # AWS may have acted
 NOT_SENT = "CLINotSent"  # the AWS CLI stopped before sending (bad parameters, configuration or credentials): nothing reached AWS
+CREDENTIAL_CODES = ("ExpiredToken", "ExpiredTokenException", "RequestExpired", "InvalidClientTokenId", "UnrecognizedClientException", "AuthFailure",
+                    "InvalidAccessKeyId", "InvalidToken", "SignatureDoesNotMatch")  # AWS refused the credentials themselves, not a permission
+CREDENTIAL_TEXT = re.compile(  # the AWS CLI found, loaded or refreshed no usable credentials, so it signed and sent nothing; an expired SSO session exits 255
+    r"Unable to locate (?:credentials|authorization token)|Partial credentials found in|Error when retrieving (?:credentials|token) from|"
+    r"Error loading SSO Token|The SSO session associated with this profile|when resolving AWS credentials or|Error loading login session token|"
+    r"Your session has expired(?:\.| or credentials have changed)|Unable to (?:create or )?refresh login credentials|"
+    r"Error loading or redeeming a login authorization code|refreshed credentials are still expired")
 DENIED_CODES = ("UnauthorizedOperation", "AccessDenied", "AccessDeniedException")
 TRANSIENT_CODES = LOST_CODES + SERVER_ERRORS + ("RequestLimitExceeded", "Throttling", "ThrottlingException")  # NOT_SENT is not: credentials or parameters do not mend on a rerun
 API_REGIONS = {"global": "us-east-1"}  # a finding of a global service (CloudFront) is called in the Region its API signs in
@@ -61,6 +69,24 @@ def retry_later(code):
     """An error a later run may not get: no answer, a server error, a throttle, or the skill's RETRY_LATER. Any other code (a denial,
     a parameter AWS or the CLI rejects, missing credentials, a resource AWS does not know) gives the same answer on every run, so it is final."""
     return lost_code(code) or code in TRANSIENT_CODES or code in RETRY_LATER
+
+
+def credential_error(error):
+    """Whether a call's error (its record's `error`) says the credentials are missing, expired or not valid: the person fixes them, then the
+    same command works. A denied permission is not one."""
+    return error["code"] in CREDENTIAL_CODES or (error["code"] == NOT_SENT and bool(CREDENTIAL_TEXT.search(error["message"])))
+
+
+def unread(what, error, done="read"):
+    """A read of plan_resource that failed, as the entry's field: `credentials` when they stopped working, so every later read would fail the
+    same way and plan ends its checks; `unchecked` when a later run may answer it (a throttle, a server error, no answer), so plan writes
+    nothing and its next action is "plan again"; otherwise `refusal`, which sends the person to the proposal. An answer that lacks what was
+    read (EmptyAnswer) is a refusal, also where apply tries it again: nothing is approved yet, and the person looks. `error` is the call's
+    "CODE: message"; `done` is the verb of the reason."""
+    code, _, message = error.partition(": ")
+    if credential_error({"code": code, "message": message}):
+        return {"credentials": "the credentials stopped working during its check: %s" % error}
+    return {"unchecked" if retry_later(code) and code != "EmptyAnswer" else "refusal": "%s could not be %s: %s" % (what, done, error)}
 
 
 class UsageError(Exception):
@@ -144,7 +170,7 @@ def aws(service, operation, params, region, profile=None):
         json.dump(params, handle)
     command = ["aws", service, kebab(operation), "--cli-input-json", "file://" + handle.name, "--output", "json", "--no-cli-pager",
                "--region", region] + (["--profile", profile] if profile else [])
-    env = dict(os.environ, AWS_PAGER="")
+    env = dict(os.environ, AWS_PAGER="", AWS_CLI_ERROR_FORMAT="legacy")  # the error code below is read from the legacy text
     if write:
         env["AWS_MAX_ATTEMPTS"] = "1"  # the CLI's default of three attempts could send a write twice
     else:
@@ -168,8 +194,10 @@ def aws(service, operation, params, region, profile=None):
         record["output"] = output
     else:
         match = re.search(r"An error occurred \(([\w.]+)\) when calling the \w+ operation(?: \([^)]*\))?: (.*)", stderr, re.S)
-        # exit 252 (parameters) and 253 (configuration, credentials): the CLI stopped before it sent anything
-        code, message = (match.group(1), match.group(2).strip()) if match else (NOT_SENT if returncode in (252, 253) else "CLIError", stderr)
+        # exit 252 (parameters) and 253 (configuration, credentials): the CLI stopped before it sent anything. Exit 255 with a credential
+        # error too, but a read is tried again when the container's credential endpoint (CloudShell, ECS, EKS) gave no usable answer
+        unsent = returncode in (252, 253) or (returncode == 255 and CREDENTIAL_TEXT.search(stderr) and (write or "Error retrieving metadata" not in stderr))
+        code, message = (match.group(1), match.group(2).strip()) if match else (NOT_SENT if unsent else "CLIError", stderr)
         record["error"] = {"code": code, "message": message}
     CALLS.append(record)
     return record
@@ -212,8 +240,8 @@ def render(entry, values=None, dry_run=False):
     words = ["aws", entry["service"], kebab(entry["operation"])]
     for key, value in params.items():
         flag = "--" + kebab(key)
-        if value is True:
-            words.append(flag)
+        if isinstance(value, bool):  # the AWS CLI spells a false flag --no-<flag>
+            words.append(flag if value else "--no-" + flag[2:])
         elif isinstance(value, list) and value and all(isinstance(item, (str, int)) for item in value):
             words += [flag] + [shell_word(item) for item in value]
         elif isinstance(value, (dict, list)):
@@ -259,7 +287,8 @@ def guide_block():
         lines.append("")
     lines += ["## States and recovery", "", "| State | What it means | What to do |", "| --- | --- | --- |"]
     lines += ["| `%s` | %s | %s |" % (state, meaning, action) for state, (meaning, action) in RECOVERY.items()]
-    return "\n".join(lines) + "\n"
+    numbers = {entry["id"]: str(number) for number, entry in enumerate(STEPS, 1)}
+    return re.sub(r"\{step:(\w+)\}", lambda named: numbers[named.group(1)], "\n".join(lines) + "\n")
 
 
 def read_json(path, what):
@@ -398,6 +427,7 @@ class Context:
         self.entries = {entry[ID_KEY]: entry for entry in plan[RESOURCES_KEY]}
         self.halted, self.reasons, self.dry_runs, self.prior = {}, {}, set(), list((execution or {}).get("calls", []))
         self.first_call = len(CALLS)
+        self.recovery_saved = set()  # the resources whose recovery record this run saved
 
     def values(self, rid=None, **extra):
         values = {"region": self.region, "plan-id": self.plan["plan_id"]}
@@ -472,10 +502,12 @@ class Context:
 
     def keep_recovery(self, rid, saved):
         """Save what the resource's first write replaces, as a JSON file beside execution.json, before that write is sent. True once
-        saved (a resumed run keeps the first record: by then a write may have changed the resource); False when it cannot be saved,
-        with the resource halted as failed and nothing sent. With RECOVERY_RECORD set, write() sends nothing until this succeeded."""
+        saved; False when it cannot be saved, with the resource halted as failed and nothing sent. Once a write may have reached AWS, a
+        resumed run keeps the first record: the resource may no longer be what it was. Until then each run saves it again, so a run
+        that follows a refused write does not act with an earlier run's copy of the resource. With RECOVERY_RECORD set, write() sends
+        nothing until this succeeded."""
         rec = self.record(rid)
-        if rec.get("recovery"):
+        if rec.get("recovery") and resource_started(rec):
             return True
         safe = re.sub(r"[^\w.-]", "_", rid)  # an ID that needed changing gets a short hash of itself, so two IDs never share a file
         path = os.path.join(os.path.dirname(self.path), "recovery-%s.json" % (
@@ -488,8 +520,15 @@ class Context:
             self.halt(rid, "the recovery record %s could not be saved (%s), so nothing was sent" % (path, fault), False)
             return False
         rec["recovery"] = {"path": path, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "saved_at": moment}
+        self.recovery_saved.add(rid)
         self.save()
         return True
+
+    def recovery_stale(self, rid):
+        """Whether an earlier run saved the resource's recovery record and no write may have reached AWS since: the resource may have
+        changed, so a handler of a state reached without a write reads it and saves the record again before it sends one."""
+        rec = self.record(rid)
+        return bool(rec.get("recovery")) and not resource_started(rec) and rid not in self.recovery_saved
 
     def expired(self, rid, rec):
         """Whether the plan expired before this resource's first write; the resource is then stopped. Asked at each resource's first
@@ -625,8 +664,10 @@ def cmd_plan(args):
     identity = ctx.call("account")
     plan["caller_identity"] = identity.get("output") or identity.get("error")
     general, unchecked = None, {}  # unchecked: the resources a read could not check; then no plan is written
+    later = True  # whether a later run may get the answers that are missing; if not, the person fixes the credentials first
     if "error" in identity:
         unchecked = {rid: "the account could not be checked: %s" % identity["error"]["code"] for rid in ids}
+        later = retry_later(identity["error"]["code"])
     elif identity["output"].get("Account") != assessment["account"]:
         general = "the credentials are for account %s; the finding is for account %s" % (identity["output"].get("Account"), assessment["account"])
     elif region not in assessment["regions"]:
@@ -643,6 +684,9 @@ def cmd_plan(args):
         else:
             ctx.entries[rid] = {ID_KEY: rid}  # what the live check's reads need: the resource's ID
             entry = dict(plan_resource(ctx, finding, rid), **{ID_KEY: rid})
+            if entry.get("credentials"):  # every later read would fail the same way
+                unchecked[rid], later = entry["credentials"], False
+                break
             entry.setdefault("refusal", None)
             if entry.get("unchecked"):  # plan_resource's why, for a read a later run may answer (a throttle, a server error)
                 unchecked[rid] = entry["unchecked"]
@@ -652,11 +696,9 @@ def cmd_plan(args):
             if not s.get("manual") and (not s.get("kinds") or entry.get("variant") in s["kinds"])]
         plan[RESOURCES_KEY].append(entry)
     if unchecked:  # a plan that checked only some resources is not one to approve: nothing is written, and the same --out stays usable
-        account = "error" in identity
-        later = not account or retry_later(identity["error"]["code"])
         rows = [{ID_KEY: rid, "state": "not_checked" if rid in unchecked else "not_planned", "reason": unchecked.get(rid),
                  "next_action": PLAN_AGAIN if later else "fix the credentials, then run plan again with the same command; nothing was written"} for rid in ids]
-        reason = (unchecked[ids[0]] if account else "; ".join("%s: %s" % (rid, unchecked[rid]) for rid in ids if rid in unchecked)) + "; nothing was written"
+        reason = (unchecked[ids[0]] if "error" in identity else "; ".join("%s: %s" % (rid, unchecked[rid]) for rid in ids if rid in unchecked)) + "; nothing was written"
         return emit("plan", "in_progress" if later else "failed", rows, None, None, reason, {"plan": None})
     plan["calls"] = CALLS[ctx.first_call:]
     path = os.path.join(out, "plan.json")
@@ -1040,6 +1082,7 @@ def main(argv=None):
 # CloudFront compression: the skill's definitions the skeleton reads. The change is the hosted CloudFront compression fixer's (Compress on
 # every cache behaviour; Managed-CachingOptimizedForUncompressedObjects swapped for Managed-CachingOptimized; gzip and brotli turned on in
 # a custom cache policy; legacy cache settings with every TTL above 0 moved to a cache policy made from them; tags), made more safely: a
+# legacy behaviour that already compresses left as it is, a
 # wider live check, the configurations saved before the first write, each write sent once with the ETag read before it (IfMatch), and a
 # lost answer reconciled from AWS.
 SKILL_ID, FIXER_ID = "co-cloudfront-compression", "cloudfront-compression"
@@ -1119,7 +1162,7 @@ STEPS = (
               "answer without a `Quantity` that matches `Items` is no answer: stop, and read it again later.",
      "permission": "`cloudfront:ListDistributionsByCachePolicyId`"},
     {"id": "custom_policies", "title": "Find a cache policy made from the same legacy settings",
-     "when": "plan and apply, when a behaviour's legacy cache settings, every TTL above 0, move to a cache policy",
+     "when": "plan and apply, when the legacy cache settings of a behaviour that does not compress yet, every TTL above 0, move to a cache policy",
      "service": "cloudfront", "operation": "ListCachePolicies", "params": {"Type": "custom"},
      "check": "such a policy is named `cloudfix-cache-policy-`, the SHA-256 of the behaviour's legacy settings, a hyphen and a number. One with the "
               "same TTLs, headers, cookies and query strings, and gzip and brotli on, is used as it is; otherwise step 8 makes one, numbered one "
@@ -1401,7 +1444,7 @@ class Changes:
         return self.lists[step_id]
 
     def behaviour(self, path, behaviour):
-        """Change one cache behaviour of the target in place: (its row, None), or (None, why the distribution is refused)."""
+        """Change one cache behaviour of the target in place: (its row, None), or (None, {"refusal", "unchecked" or "credentials": why})."""
         pid = behaviour.get("CachePolicyId") or None
         row = {"path": path, "compress_before": behaviour.get("Compress"), "policy_before": pid, "policy_name": None, "change": None,
                "policy_after": pid, "policy_after_name": None, "legacy_kept": False}
@@ -1410,7 +1453,7 @@ class Changes:
             return self.legacy(path, behaviour, row)
         managed, why = self.listed("managed_policies")
         if why:
-            return None, "the managed cache policies could not be listed: %s" % why
+            return None, unread("the managed cache policies", why, "listed")
         known = {policy.get("Id"): policy.get("CachePolicyConfig") or {} for policy in managed}
         if pid not in known:
             return self.custom(path, pid, row)
@@ -1419,14 +1462,15 @@ class Changes:
         if config.get("Name") == UNCOMPRESSED:
             optimized = policy_named(managed, OPTIMIZED)
             if optimized is None:
-                return None, "AWS lists no %s cache policy to use in place of %s" % (OPTIMIZED, UNCOMPRESSED)
+                return None, {"refusal": "AWS lists no %s cache policy to use in place of %s" % (OPTIMIZED, UNCOMPRESSED)}
             behaviour["CachePolicyId"] = row["policy_after"] = optimized["Id"]
             row.update(change="swap", policy_after_name=OPTIMIZED)
         elif disables_caching(config):
-            return None, "cache behaviour %s uses the managed cache policy %s, which disables caching, so it cannot compress" % (path, config.get("Name"))
+            return None, {"refusal": "cache behaviour %s uses the managed cache policy %s, which disables caching, so it cannot compress" % (
+                path, config.get("Name"))}
         elif not compresses(config):
-            return None, ("cache behaviour %s uses the managed cache policy %s, which does not turn on both gzip and brotli and which only AWS can "
-                          "change; choose a cache policy that does" % (path, config.get("Name")))
+            return None, {"refusal": "cache behaviour %s uses the managed cache policy %s, which does not turn on both gzip and brotli and which "
+                                     "only AWS can change; choose a cache policy that does" % (path, config.get("Name"))}
         return row, None
 
     def custom(self, path, pid, row):
@@ -1434,21 +1478,21 @@ class Changes:
             self.configs[pid] = read_policy(self.ctx, self.rid, pid)
         config, etag, error = self.configs[pid]
         if error:
-            return None, "cache policy %s could not be read: %s" % (pid, error)
+            return None, unread("cache policy %s" % pid, error)
         if config is None:
-            return None, "cache policy %s, which cache behaviour %s uses, does not exist" % (pid, path)
+            return None, {"refusal": "cache policy %s, which cache behaviour %s uses, does not exist" % (pid, path)}
         name = config.get("Name")
         row["policy_name"] = row["policy_after_name"] = name
         if disables_caching(config):
-            return None, "cache behaviour %s uses cache policy %s, which disables caching (every TTL is 0), so it cannot compress" % (path, name)
+            return None, {"refusal": "cache behaviour %s uses cache policy %s, which disables caching (every TTL is 0), so it cannot compress" % (path, name)}
         if compresses(config):
             return row, None
         if encoding_in_key(config):
-            return None, "cache policy %s has Accept-Encoding among its headers, which a cache policy with gzip and brotli cannot hold" % name
+            return None, {"refusal": "cache policy %s has Accept-Encoding among its headers, which a cache policy with gzip and brotli cannot hold" % name}
         if pid not in self.updates:
             others, more, error = read_users(self.ctx, self.rid, pid)
             if error:
-                return None, "the distributions that use cache policy %s could not be listed: %s" % (name, error)
+                return None, unread("the distributions that use cache policy %s" % name, error, "listed")
             target = json.loads(json.dumps(config))
             target.setdefault("ParametersInCacheKeyAndForwardedToOrigin", {}).update(EnableAcceptEncodingGzip=True, EnableAcceptEncodingBrotli=True)
             self.updates[pid] = {"id": pid, "name": name, "etag": etag, "config": config, "target": target, "shared_with": others,
@@ -1459,13 +1503,15 @@ class Changes:
 
     def legacy(self, path, behaviour, row):
         """Legacy cache settings: with every TTL above 0 they move to a cache policy made from them, as the hosted fixer does; otherwise
-        only Compress changes."""
-        if not all(isinstance(behaviour.get(key), (int, float)) and not isinstance(behaviour.get(key), bool) and behaviour[key] > 0 for key in TTL_KEYS):
+        only Compress changes. A behaviour that already compresses keeps its legacy settings: it needs no change, and a cache policy made
+        for it would count toward the account's quota of custom cache policies (the hosted fixer moves it too)."""
+        if row["compress_before"] is True or not all(
+                isinstance(behaviour.get(key), (int, float)) and not isinstance(behaviour.get(key), bool) and behaviour[key] > 0 for key in TTL_KEYS):
             row["legacy_kept"] = True
             return row, None
         why = legacy_refusal(path, behaviour)
         if why:
-            return None, why
+            return None, {"refusal": why}
         digest = behaviour_hash(behaviour)
         config = new_policy_config(behaviour, "", self.ctx.plan["plan_id"])
         # the hosted fixer's hash is the same for some settings that cache differently (QueryString true with no cache keys, and false):
@@ -1474,7 +1520,7 @@ class Changes:
         if key not in self.creates and key not in self.reuses:
             policies, why = self.listed("custom_policies")
             if why:
-                return None, "the custom cache policies could not be listed: %s" % why
+                return None, unread("the custom cache policies", why, "listed")
             prefix = POLICY_PREFIX + digest + "-"
             named = [policy for policy in policies if str((policy.get("CachePolicyConfig") or {}).get("Name") or "").startswith(prefix)]
             same = next((policy for policy in reversed(named) if policy_key(policy.get("CachePolicyConfig") or {}) == policy_key(config)), None)
@@ -1509,22 +1555,22 @@ def plan_resource(ctx, finding, rid):
         return dict(entry, refusal="the finding's parameters name distribution %s, not %s" % (parameters.get("distribution_id"), rid))
     config, etag, error = read_distribution(ctx, rid)
     if error:
-        return dict(entry, refusal="the distribution could not be read: %s" % error)
+        return dict(entry, **unread("the distribution", error))
     if config is None:
         return dict(entry, refusal="the distribution no longer exists")
     entry.update(arn="arn:%s:cloudfront::%s:distribution/%s" % (partition(ctx.plan), ctx.plan["account"], rid), etag=etag, current=config)
     tags, error = read_tags(ctx, rid, entry["arn"])
     if error:
-        return dict(entry, refusal="the distribution's tags could not be read: %s" % error)
+        return dict(entry, **unread("the distribution's tags", error))
     entry["tags"] = tags
     refusal = tag_refusal(tags)
     if refusal:
         return dict(entry, refusal=refusal)
     work, target, rows = Changes(ctx, rid), json.loads(json.dumps(config)), []
     for path, behaviour in behaviours(target):
-        row, refusal = work.behaviour(path, behaviour)
-        if refusal:
-            return dict(entry, refusal=refusal)
+        row, problem = work.behaviour(path, behaviour)
+        if problem:
+            return dict(entry, **problem)
         rows.append(row)
     entry.update(target=target, behaviors=rows, policy_updates=list(work.updates.values()), policy_creates=list(work.creates.values()),
                  policy_reuses=list(work.reuses.values()))
@@ -1548,7 +1594,8 @@ def behaviour_line(row):
         return "%s, and its legacy cache settings move to the %s cache policy %s" % (before, "new" if row["change"] == "create" else "existing",
                                                                                    row["policy_after_name"])
     if row["legacy_kept"]:
-        return "%s; its legacy cache settings stay (a TTL is 0, so they do not move to a cache policy)" % before
+        return "%s; its legacy cache settings stay (%s)" % (before, "it needs no change" if row["compress_before"] is True else
+                                                               "a TTL is 0, so they do not move to a cache policy")
     return "%s; its cache policy %s already has gzip and brotli" % (before, row["policy_name"] or row["policy_before"])
 
 

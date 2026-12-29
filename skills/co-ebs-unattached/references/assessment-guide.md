@@ -98,7 +98,7 @@ One complete run in `public_prices` mode, as `scripts/assess.py` writes it: two 
   "schema_version": "1.0",
   "skill": {
     "id": "co-ebs-unattached",
-    "revision": "0.6.3",
+    "revision": "0.6.4",
     "source_ref": null
   },
   "run": {

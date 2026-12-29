@@ -123,7 +123,7 @@ Three gp2 volumes discovered in one region, `public_prices` mode, illustrative p
   "schema_version": "1.0",
   "skill": {
     "id": "co-gp2-to-gp3",
-    "revision": "0.5.3",
+    "revision": "0.5.4",
     "source_ref": null
   },
   "run": {

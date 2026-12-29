@@ -10,7 +10,7 @@ The fixer needs Python 3.9 or later and AWS CLI v2, as the assessment script doe
 
 ## What the fixer does
 
-1. `plan` checks the account and each bucket live (its tags and its lifecycle configuration), and writes `plan.json` and `plan.md`: the rules the bucket keeps, the rule it gains, the estimate and when the finding was made, the write permissions AWS cannot check in advance, and the commands below filled in for each bucket. It prints the plan's SHA-256.
+1. `plan` checks the account and each bucket live (its tags and its lifecycle configuration), and writes `plan.json` and `plan.md`: the rules the bucket keeps, the rule it gains, the estimate and when the finding was made, the write permissions AWS cannot check in advance, and the commands below filled in for each bucket. It prints the plan's SHA-256. If a read gets no answer (a throttle, a server error), `plan` writes nothing and exits 3: run the same command again later; the same `--out` folder is still empty, so it can be used again.
 2. `apply --plan <dir>/plan.json --approve <SHA-256> --approval-text-file - <<'CLOUDFIX_APPROVAL_END'`, followed by the person's words and a line `CLOUDFIX_APPROVAL_END`, checks that the plan is the one approved and not older than 24 hours, checks the bucket again, saves the configuration it replaces as a recovery record, writes the configuration with the rule added, waits until AWS shows it, then tags the bucket. It records each step in `execution.json` before going on, so running `apply` again continues where it stopped without repeating a write. Exit 3 means "still in progress, run it again". The quoted heredoc passes the person's words to the fixer unchanged; inside `"..."` the shell would expand `$` and backticks in them. If a line of their words is exactly the end word, the words would end there: choose another end word, on both lines.
 3. `status` reports, from AWS and `execution.json` only, where the run is, the bucket's live rules and, once the recovery record is saved, the commands that restore it.
 4. `cleanup` deletes nothing: the recovery point is the recovery record, a local file, not something in AWS.
@@ -25,7 +25,7 @@ The fixer changes nothing, and the change proposal stays the route, when:
 
 - the credentials are for another account than the finding's, or another account owns the bucket (every S3 call names the finding's account as `ExpectedBucketOwner`, and S3 refuses it);
 - the assessment did not recommend the bucket, or its recommendation is not `transition_to_intelligent_tiering` with the rule `CloudFix-Standard-To-Sit` for that bucket;
-- the bucket no longer exists, or its tags or lifecycle configuration cannot be read;
+- the bucket no longer exists, or reading its tags or lifecycle configuration fails with a final error, such as `AccessDenied`, or returns an answer without the `TagSet` or `Rules` it should hold (a throttle, a server error or a lost answer is not a refusal: `plan` exits 3, so plan again later);
 - it carries the `cloudfix:dontFixIt` tag, whatever its value;
 - it carries a tag whose key starts with `aws:`: a CloudFormation stack or another AWS service manages it, so change its lifecycle rules there. S3 also refuses a tag set that names such a tag, so the bucket could not be tagged after the change;
 - the four `cloudfix-ai:*` tags would take it past 50 tags, S3's limit;

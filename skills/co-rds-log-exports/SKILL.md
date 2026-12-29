@@ -2,7 +2,7 @@
 name: co-rds-log-exports
 description: Find RDS DB instances and clusters whose log exports to CloudWatch Logs cost money, with CloudFix's own verdict and savings from its RdsDisableCloudWatchLogExport finder. Use when asked about RDS logging cost or CloudWatch Logs charges from databases. A script collects the evidence on this machine and shows exactly what would be sent; after a yes it goes to CloudFix's Agent API, which runs the finder. No CloudFix account or token.
 metadata:
-  version: "0.4.0"
+  version: "0.4.1"
 ---
 
 # Assess RDS log exports to CloudWatch Logs

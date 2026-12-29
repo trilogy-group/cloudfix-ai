@@ -2,7 +2,7 @@
 name: co-gp2-to-gp3
 description: Assess AWS EBS gp2 volumes for conversion to gp3 with the customer's own read access, using the checks and cost arithmetic of CloudFix's finder. Use when asked to find gp2 volumes to convert, estimate the savings or prepare that change without a CloudFix account, token or API.
 metadata:
-  version: "0.5.3"
+  version: "0.5.4"
 ---
 
 # Assess gp2 to gp3 volume conversion

@@ -2,7 +2,7 @@
 name: co-s3-intelligent-tiering
 description: Assess whether S3 buckets should move Standard and Standard-IA storage to Intelligent-Tiering with a lifecycle rule, and what that saves, with the customer's own AWS reads and the rules of CloudFix's StandardToSIT finder. Use when asked whether buckets should transition to Intelligent-Tiering, what it would save or to add that rule, without a CloudFix account, token or API.
 metadata:
-  version: "0.8.2"
+  version: "0.8.3"
 ---
 
 # Assess S3 Intelligent-Tiering

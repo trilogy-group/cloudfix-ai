@@ -21,7 +21,7 @@ Use these literal values. Do not invent others.
 | --- | --- |
 | `schema_version` | `1.0` |
 | `skill.id` | `co-cloudfront-compression` |
-| `skill.revision` | The `metadata.version` in the `SKILL.md` frontmatter, currently `0.7.2` |
+| `skill.revision` | The `metadata.version` in the `SKILL.md` frontmatter, currently `0.7.3` |
 | `run.mode` | `local_code` when `scripts/assess.py` produced the result; `guided` on the guided path |
 | `scope.regions` | `["global"]` |
 | `resource.type` | `AWS::CloudFront::Distribution` |
@@ -156,7 +156,7 @@ A `technical_only` run of `scripts/assess.py` over a whole account with five dis
   "schema_version": "1.0",
   "skill": {
     "id": "co-cloudfront-compression",
-    "revision": "0.7.2",
+    "revision": "0.7.3",
     "source_ref": null
   },
   "run": {

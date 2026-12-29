@@ -145,7 +145,7 @@ Four users discovered, supplied prices, a complete run: one recommended, one rej
   "schema_version": "1.0",
   "skill": {
     "id": "co-quicksight-idle-users",
-    "revision": "0.7.2",
+    "revision": "0.7.3",
     "source_ref": null
   },
   "run": {
@@ -847,7 +847,7 @@ A denied `ListUsers` happens often with read-only roles. It is a failed read, ne
   "schema_version": "1.0",
   "skill": {
     "id": "co-quicksight-idle-users",
-    "revision": "0.7.2",
+    "revision": "0.7.3",
     "source_ref": null
   },
   "run": {
