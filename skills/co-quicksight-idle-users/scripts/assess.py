@@ -1040,10 +1040,12 @@ def run(args):
     # 5. costs
     supplied = evidence.files.get("supplied-costs") if pricing_mode == "supplied" else None
     supplied_rows = {row["resourceId"]: row for row in (supplied or {}).get("resources", [])}
-    # A list price is read only for a user that is otherwise eligible: no check before the cost left an issue, every tag and asset read is there, and the
-    # opt-out passes as in DontFixItOptOut (every opt-out value is the empty string). An unknown check or opt-out gets no price read.
-    priceable = {arn for arn in standing if not (rows[arn]["needs"] or rows[arn]["errors"] or reads[arn]["errors"] or reads[arn]["missing"])
-                 and all(tag.get("Value") == "" for tag in reads[arn]["tags"] if tag.get("Key") == OPT_OUT_TAG)} if pricing_mode == "public_prices" else set()
+    # A cleared user is eligible but for its cost: no check before the cost left an issue, every tag and asset read is there, and the opt-out passes as in
+    # DontFixItOptOut (every opt-out value is the empty string). Only a cleared user gets a list price read, and an
+    # unresolved row (needs_evidence or error) is `eligible` only for a cleared user.
+    cleared = {arn for arn in standing if not (rows[arn]["needs"] or rows[arn]["errors"] or reads[arn]["errors"] or reads[arn]["missing"])
+               and all(tag.get("Value") == "" for tag in reads[arn]["tags"] if tag.get("Key") == OPT_OUT_TAG)}
+    priceable = cleared if pricing_mode == "public_prices" else set()
     priced_kinds = sorted({KIND_BY_ROLE[by_arn[arn]["Role"]] for arn in priceable})
     public = price_failure = None
     if priced_kinds:
@@ -1128,7 +1130,7 @@ def run(args):
         if decision == "not_recommended" and technical:
             finding["technical_eligibility"] = "eligible"
         elif decision in ("needs_evidence", "error"):
-            finding["technical_eligibility"] = "eligible" if technical and all(row["status"] == "pass" for row in checks[1:6]) and checks[-1]["status"] != "not_evaluated" and not asset_fault else "unknown"
+            finding["technical_eligibility"] = "eligible" if arn in cleared else "unknown"
         parameters = dict({"fromPrincipalId": user["PrincipalId"], "toUserArn": receiver["Arn"]}, **reads_for["assets"]) if user and receiver and len(reads_for["assets"]) == 4 else None
         if decision == "recommended":
             finding["recommendation"] = {"action": "grant_owner_permissions_and_delete_user", "parameters": parameters}

@@ -2,7 +2,7 @@
 name: co-quicksight-idle-users
 description: Assess idle AWS QuickSight users with the customer's own AWS read access and the checks of CloudFix's QsRemoveIdleUser finder. Use when asked which QuickSight users are idle or unused, or to replay recorded QuickSight evidence. The assessment is read-only; its fixer grants assets and deletes a user only after the person approves. No CloudFix account, API or token.
 metadata:
-  version: "0.7.3"
+  version: "0.7.4"
 ---
 
 # Assess idle QuickSight users

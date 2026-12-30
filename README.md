@@ -1,6 +1,6 @@
 # CloudFix AI
 
-AWS cost optimization skills for your agent. **Public preview: ten assessments.** Five run locally. Five more send evidence your agent collects to the CloudFix Agent API, which answers with the verdict. Eight of the ten, all five local skills and three Agent API skills, can also make the change they recommend, through a bundled fixer that runs only after you approve its plan. A separate skill, [CloudFix sign-up](#sign-up-for-cloudfix), signs you up for CloudFix itself.
+AWS cost optimization skills for your agent. **Public preview: ten assessments.** Five run locally. Five more send evidence your agent collects to the CloudFix Agent API, which answers with the verdict. Nine of the ten, all five local skills and four Agent API skills, can also make the change they recommend, through a bundled fixer that runs only after you approve its plan. A separate skill, [CloudFix sign-up](#sign-up-for-cloudfix), signs you up for CloudFix itself.
 
 Give your agent this repository URL and name the assessment you want. It can select a full commit SHA and fetch the complete skill package without a GitHub login or permanent installation. Use your existing AWS access; the assessments require no CloudFix account, token or new AWS infrastructure. The five local skills contact no CloudFix service, except to send [feedback](FEEDBACK.md) you approve. Implementation source, build tooling, tests and customer run data are maintained separately.
 
@@ -20,7 +20,7 @@ These are public previews for feedback and iteration. Trial assessments found pr
 
 ## Agent API skills
 
-Each package contains `SKILL.md`, `scripts/collect.py` and `references/request.md`; RDS idle clusters, gp3 to st1 and Aurora I/O-Optimized to Standard also hold a fixer (see [Fixers](#fixers)). The assessment needs Python 3.9 or later, AWS CLI v2 and `curl` on the machine. Your agent runs `collect.py`, which collects the evidence with your read-only AWS access and writes each request for you to review; after your yes, the agent sends it to the CloudFix Agent API (`https://app.cloudfix.com/api/v3/agent/`, anonymous, no token). CloudFix runs the check and answers with the verdict and the savings; it never connects to your account. The served [OpenAPI definition](https://app.cloudfix.com/api/v3/agent/openapi.json) is the contract.
+Each package contains `SKILL.md`, `scripts/collect.py` and `references/request.md`; RDS idle clusters, RDS log exports, gp3 to st1 and Aurora I/O-Optimized to Standard also hold a fixer (see [Fixers](#fixers)). The assessment needs Python 3.9 or later, AWS CLI v2 and `curl` on the machine. Your agent runs `collect.py`, which collects the evidence with your read-only AWS access and writes each request for you to review; after your yes, the agent sends it to the CloudFix Agent API (`https://app.cloudfix.com/api/v3/agent/`, anonymous, no token). CloudFix runs the check and answers with the verdict and the savings; it never connects to your account. The served [OpenAPI definition](https://app.cloudfix.com/api/v3/agent/openapi.json) is the contract.
 
 | Skill | Assessment | Preview qualification |
 | --- | --- | --- |
@@ -34,7 +34,7 @@ Each package contains `SKILL.md`, `scripts/collect.py` and `references/request.m
 
 ### Fixers
 
-Eight packages also hold `scripts/fix.py` and `references/fix-guide.md`: the five local skills, and RDS idle clusters, gp3 to st1 and Aurora I/O-Optimized to Standard. After an assessment recommends a resource (for an Agent API skill, the saved Agent API answer), your agent runs `fix.py plan`, which only reads, and shows you the plan. It runs `fix.py apply` only after you approve that plan in the conversation. A fixer needs Python 3.9 or later and the AWS CLI, also for an Agent API skill. It uses your own AWS credentials, sends nothing to CloudFix, and refuses a resource tagged `cloudfix:dontFixIt`. Each guide lists every command its fixer runs, its other refusals and requirements (some fixers' `apply` needs macOS or Linux), and how to go back.
+Nine packages also hold `scripts/fix.py` and `references/fix-guide.md`: the five local skills, and RDS idle clusters, RDS log exports, gp3 to st1 and Aurora I/O-Optimized to Standard. After an assessment recommends a resource (for an Agent API skill, the saved Agent API answer), your agent runs `fix.py plan`, which only reads, and shows you the plan. It runs `fix.py apply` only after you approve that plan in the conversation. A fixer needs Python 3.9 or later and the AWS CLI, also for an Agent API skill. It uses your own AWS credentials, sends nothing to CloudFix, and refuses a resource tagged `cloudfix:dontFixIt`. Each guide lists every command its fixer runs, its other refusals and requirements (some fixers' `apply` needs macOS or Linux), and how to go back.
 
 | Fixer | What `apply` changes |
 | --- | --- |
@@ -44,6 +44,7 @@ Eight packages also hold `scripts/fix.py` and `references/fix-guide.md`: the fiv
 | CloudFront compression | Turns on compression for every cache behavior, with a cache policy that allows gzip and brotli. |
 | QuickSight idle users | Gives a receiver owner permissions on the user's assets, then deletes the user. AWS cannot undo the deletion. |
 | RDS idle clusters | Deletes the database and keeps a final snapshot. AWS cannot undo the deletion; a restore is a new database with a new endpoint. |
+| RDS log exports | Turns off the database's log exports to CloudWatch Logs, applied immediately. The log groups and their logs stay, and the recovery record holds the command that turns the same exports back on. |
 | gp3 to st1 | Makes a recovery snapshot and changes the volume to st1 or sc1, growing one smaller than 125 GiB. AWS cannot cancel a submitted modification, and a grown volume cannot shrink. |
 | Aurora I/O-Optimized to Standard | Switches the cluster's storage to Aurora Standard, applied immediately. |
 
